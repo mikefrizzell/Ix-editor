@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ix-core",
+    "crates/ix-store",
+    "crates/ix-plugin",
+    "crates/ix-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+crossterm = "0.29"
+jiff = { version = "1.1", features = ["serde"] }
+nucleo-matcher = "0.3"
+ratatui = "0.30"
+ropey = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde-saphyr = "3.1"
+thiserror = "2.0"
+toml = "1.2"
+unicode-segmentation = "1.14"
+unicode-width = "0.2"
+
+ix-core = { path = "crates/ix-core" }
+ix-store = { path = "crates/ix-store" }
+ix-plugin = { path = "crates/ix-plugin" }
+
+[workspace.lints.clippy]
+all = "warn"
