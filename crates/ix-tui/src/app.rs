@@ -1,11 +1,16 @@
+use crate::clipboard::OsClipboard;
 use crate::config::Config;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ix_core::{
-    Buffer, CommandRegistry, GardenGraph, Mode, NoteFormat, NoteId, NoteState, PendingKey,
+    Buffer, CommandRegistry, GardenGraph, LinkTarget, Mode, NoteFormat, NoteId, NoteState,
+    PendingKey,
 };
-use ix_plugin::{GardenEvent, GardenStatsPlugin, PluginAction, PluginContext, PluginHost};
-use ix_store::{GardenStore, link_at_char_col};
+use ix_plugin::{
+    ExportNote, GardenEvent, GardenStatsPlugin, GraphExportPlugin, PluginAction, PluginContext,
+    PluginHost,
+};
+use ix_store::{DirWatcher, GardenStore, WatchEvent, link_at_char_col};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use std::path::Path;
@@ -14,6 +19,73 @@ use std::path::Path;
 pub enum View {
     Homescreen,
     Editor,
+    Tending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TendTab {
+    #[default]
+    Stale,
+    Orphans,
+    Promotions,
+    Tags,
+    Projects,
+}
+
+impl TendTab {
+    pub const ALL: [Self; 5] = [
+        Self::Stale,
+        Self::Orphans,
+        Self::Promotions,
+        Self::Tags,
+        Self::Projects,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stale => "Stale Sandtrout",
+            Self::Orphans => "Orphans",
+            Self::Promotions => "Ready for Maker",
+            Self::Tags => "Tags",
+            Self::Projects => "Projects",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Stale => Self::Orphans,
+            Self::Orphans => Self::Promotions,
+            Self::Promotions => Self::Tags,
+            Self::Tags => Self::Projects,
+            Self::Projects => Self::Stale,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Stale => Self::Projects,
+            Self::Orphans => Self::Stale,
+            Self::Promotions => Self::Orphans,
+            Self::Tags => Self::Promotions,
+            Self::Projects => Self::Tags,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkCandidate {
+    pub id: NoteId,
+    pub name: String,
+    pub state: NoteState,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkCompleteState {
+    /// Char offset of the opening `[[` in the buffer.
+    pub open_char_idx: usize,
+    pub query: String,
+    pub items: Vec<LinkCandidate>,
+    pub selected: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +106,56 @@ impl HomeSection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetaField {
+    #[default]
+    Name,
+    State,
+    Projects,
+    Tags,
+    Related,
+}
+
+impl MetaField {
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::State,
+        Self::Projects,
+        Self::Tags,
+        Self::Related,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::State => "State",
+            Self::Projects => "Projects",
+            Self::Tags => "Tags",
+            Self::Related => "Related",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::State,
+            Self::State => Self::Projects,
+            Self::Projects => Self::Tags,
+            Self::Tags => Self::Related,
+            Self::Related => Self::Name,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Name => Self::Related,
+            Self::State => Self::Name,
+            Self::Projects => Self::State,
+            Self::Tags => Self::Projects,
+            Self::Related => Self::Tags,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -43,6 +165,7 @@ pub enum Overlay {
     NewNotePrompt,
     Finder,
     Plugins,
+    MetadataEditor,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +182,7 @@ pub struct FinderItem {
 pub struct App {
     pub config: Config,
     pub store: GardenStore,
+    pub watcher: DirWatcher,
     pub graph: GardenGraph,
     pub commands: CommandRegistry,
     pub plugins: PluginHost,
@@ -68,7 +192,10 @@ pub struct App {
     pub overlay: Overlay,
     pub buffer: Option<Buffer>,
     pub scroll_line: usize,
+    pub last_editor_text_width: usize,
+    pub external_conflict: bool,
     pub show_inspector: bool,
+    pub clipboard: OsClipboard,
     pub status_message: Option<String>,
     pub should_quit: bool,
 
@@ -77,15 +204,22 @@ pub struct App {
     pub last_search: String,
     pub finder_items: Vec<FinderItem>,
     pub finder_selected: usize,
+    pub link_complete: Option<LinkCompleteState>,
+    pub meta_field: MetaField,
+    pub meta_editing: bool,
 
-    // Homescreen state
+    // Homescreen & Tending state
     pub home_section: HomeSection,
     pub home_selected: usize,
+    pub tend_tab: TendTab,
+    pub tend_selected: usize,
+    pub stale_days_threshold: i64,
 }
 
 impl App {
     pub fn new(garden_dir: impl AsRef<Path>, config: Config) -> Result<Self> {
         let store = GardenStore::open(garden_dir.as_ref())?;
+        let watcher = DirWatcher::new(store.root());
         let mut commands = CommandRegistry::with_builtins();
         let plugins = PluginHost::new();
 
@@ -94,8 +228,10 @@ impl App {
 
         let mut app = Self {
             show_inspector: config.show_inspector,
+            clipboard: OsClipboard::default(),
             config,
             store,
+            watcher,
             graph,
             commands: CommandRegistry::default(),
             plugins,
@@ -105,6 +241,8 @@ impl App {
             overlay: Overlay::None,
             buffer: None,
             scroll_line: 0,
+            last_editor_text_width: 0,
+            external_conflict: false,
             status_message: if warnings.is_empty() {
                 None
             } else {
@@ -115,15 +253,25 @@ impl App {
             last_search: String::new(),
             finder_items: Vec::new(),
             finder_selected: 0,
+            link_complete: None,
+            meta_field: MetaField::Name,
+            meta_editing: false,
             home_section: HomeSection::Promotions,
             home_selected: 0,
+            tend_tab: TendTab::Stale,
+            tend_selected: 0,
+            stale_days_threshold: 7,
         };
 
-        // Register built-in example plugin strictly via the public `Plugin` trait.
+        // Register built-in example plugins strictly via the public `Plugin` trait.
         let mut ctx = app.plugin_context();
-        let actions = app
+        let mut actions = app
             .plugins
             .register(Box::new(GardenStatsPlugin::default()), &mut ctx)?;
+        actions.extend(
+            app.plugins
+                .register(Box::new(GraphExportPlugin), &mut ctx)?,
+        );
         for cmd in app.plugins.registered_commands() {
             commands.register(cmd.clone());
         }
@@ -156,6 +304,20 @@ impl App {
     }
 
     fn plugin_context(&self) -> PluginContext {
+        let notes: Vec<ExportNote> = self
+            .graph
+            .notes()
+            .map(|s| ExportNote {
+                id: s.metadata.id.clone(),
+                name: s.metadata.name.clone(),
+                state: s.metadata.state,
+                date: s.metadata.formatted_date(),
+                tags: s.metadata.tags.clone(),
+                projects: s.metadata.projects.clone(),
+                outgoing: self.graph.outgoing(&s.metadata.id),
+                backlinks: self.graph.backlinks(&s.metadata.id),
+            })
+            .collect();
         PluginContext::new(
             self.buffer.as_ref().map(|b| b.metadata.clone()),
             self.graph.counts_by_state(),
@@ -163,6 +325,7 @@ impl App {
             self.graph.orphans().len(),
             self.graph.promotion_suggestions().len(),
         )
+        .with_notes(notes)
     }
 
     fn emit_event(&mut self, event: GardenEvent) {
@@ -184,6 +347,83 @@ impl App {
                 PluginAction::RegisterCommand(info) => {
                     self.commands.register(info);
                 }
+                PluginAction::WriteFile { filename, content } => {
+                    let target = if filename.is_absolute() {
+                        filename
+                    } else {
+                        self.store.root().join(filename)
+                    };
+                    if let Err(err) = std::fs::write(&target, content) {
+                        self.status_message =
+                            Some(format!("Export failed ({}): {err}", target.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks for external edits in the flat garden directory and reloads or warns on conflict.
+    pub fn poll_external_changes(&mut self) {
+        let events = self.watcher.poll();
+        if events.is_empty() {
+            return;
+        }
+        self.reload_graph();
+
+        let active_path = self.buffer.as_ref().and_then(|b| b.path.clone());
+        let Some(active) = active_path else {
+            self.status_message = Some(format!(
+                "Garden updated externally ({} change(s))",
+                events.len()
+            ));
+            return;
+        };
+
+        for event in events {
+            match event {
+                WatchEvent::Modified(p) if p == active => {
+                    let is_dirty = self.buffer.as_ref().is_some_and(|b| b.dirty);
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("note")
+                        .to_string();
+                    if is_dirty {
+                        self.external_conflict = true;
+                        self.status_message = Some(format!(
+                            "Conflict: {fname} changed externally! (:e! reload, :w overwrite)"
+                        ));
+                    } else if self.open_note_path(&p).is_ok() {
+                        self.status_message =
+                            Some(format!("Reloaded {fname} (changed externally)"));
+                    }
+                }
+                WatchEvent::Removed(p) if p == active => {
+                    self.external_conflict = true;
+                    if let Some(b) = self.buffer.as_mut() {
+                        b.dirty = true;
+                    }
+                    self.status_message =
+                        Some("Active note was removed externally! Use :w to restore".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn reload_current_from_disk(&mut self) {
+        let Some(path) = self.buffer.as_ref().and_then(|b| b.path.clone()) else {
+            self.status_message = Some("No file on disk for current note".into());
+            return;
+        };
+        match self.open_note_path(&path) {
+            Ok(()) => {
+                self.external_conflict = false;
+                self.reload_graph();
+                self.status_message = Some("Reloaded note from disk".into());
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Reload failed: {err}"));
             }
         }
     }
@@ -201,6 +441,8 @@ impl App {
         self.mode = Mode::Normal;
         self.pending = PendingKey::None;
         self.overlay = Overlay::None;
+        self.link_complete = None;
+        self.external_conflict = false;
         self.scroll_line = 0;
         self.emit_event(GardenEvent::NoteOpened(id));
         Ok(())
@@ -227,6 +469,9 @@ impl App {
         let fmt = format.unwrap_or(self.config.default_format);
         match self.store.create(title, fmt, NoteState::Sandtrout) {
             Ok(note) => {
+                if let Some(p) = note.path.as_deref() {
+                    self.watcher.record_self_write(p);
+                }
                 let id = note.metadata.id.clone();
                 let slug = note
                     .path
@@ -273,6 +518,8 @@ impl App {
         };
         match self.store.save(&note) {
             Ok(saved_path) => {
+                self.watcher.record_self_write(&saved_path);
+                self.external_conflict = false;
                 let id = buf.metadata.id.clone();
                 buf.path = Some(saved_path.clone());
                 buf.dirty = false;
@@ -327,14 +574,24 @@ impl App {
             self.status_message = Some("No open note".into());
             return;
         };
+        let old_path = buf.path.clone();
         let mut note = ix_core::Note {
-            path: buf.path.clone(),
+            path: old_path.clone(),
             format: buf.format,
             metadata: buf.metadata.clone(),
             body: buf.text(),
         };
-        match self.store.rename(&mut note, trimmed) {
-            Ok(new_path) => {
+        match self.store.rename_and_rewrite(&mut note, trimmed) {
+            Ok((new_path, rewritten)) => {
+                if let Some(old) = old_path.as_deref()
+                    && old != new_path.as_path()
+                {
+                    self.watcher.record_self_remove(old);
+                }
+                self.watcher.record_self_write(&new_path);
+                for p in &rewritten {
+                    self.watcher.record_self_write(p);
+                }
                 buf.path = Some(new_path.clone());
                 buf.metadata = note.metadata;
                 buf.dirty = false;
@@ -343,7 +600,15 @@ impl App {
                     .and_then(|n| n.to_str())
                     .unwrap_or("note");
                 self.reload_graph();
-                self.status_message = Some(format!("Renamed to {fname}"));
+                let msg = if rewritten.is_empty() {
+                    format!("Renamed to {fname}")
+                } else {
+                    format!(
+                        "Renamed to {fname} (updated links in {} note(s))",
+                        rewritten.len()
+                    )
+                };
+                self.status_message = Some(msg);
             }
             Err(err) => {
                 self.status_message = Some(format!("Rename failed: {err}"));
@@ -417,11 +682,16 @@ impl App {
                 }
                 return;
             }
+            Overlay::MetadataEditor => {
+                self.handle_metadata_key(key);
+                return;
+            }
         }
 
         match self.view {
             View::Homescreen => self.handle_home_key(key),
             View::Editor => self.handle_editor_key(key),
+            View::Tending => self.handle_tend_key(key),
         }
     }
 
@@ -441,6 +711,7 @@ impl App {
                 self.overlay = Overlay::NewNotePrompt;
             }
             KeyCode::Char('f') | KeyCode::Char('/') => self.open_finder(),
+            KeyCode::Char('t') => self.open_tending_view(),
             KeyCode::Char('p') => self.overlay = Overlay::Plugins,
             KeyCode::Tab => {
                 self.home_section = self.home_section.next();
@@ -576,13 +847,25 @@ impl App {
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
+                let wrap_w = self.last_editor_text_width;
+                let soft_wrap = self.config.soft_wrap;
                 if let Some(b) = self.buffer.as_mut() {
-                    b.move_down(mode);
+                    if soft_wrap && wrap_w > 0 {
+                        b.move_down_wrapped(mode, wrap_w);
+                    } else {
+                        b.move_down(mode);
+                    }
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                let wrap_w = self.last_editor_text_width;
+                let soft_wrap = self.config.soft_wrap;
                 if let Some(b) = self.buffer.as_mut() {
-                    b.move_up(mode);
+                    if soft_wrap && wrap_w > 0 {
+                        b.move_up_wrapped(mode, wrap_w);
+                    } else {
+                        b.move_up(mode);
+                    }
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
@@ -659,7 +942,10 @@ impl App {
             }
             KeyCode::Char('d') => {
                 if let Some(b) = self.buffer.as_mut() {
-                    b.delete_selection();
+                    let deleted = b.delete_selection();
+                    if !deleted.is_empty() {
+                        self.clipboard.set(&deleted);
+                    }
                 }
                 if self.mode == Mode::Select {
                     self.switch_mode(Mode::Normal);
@@ -667,27 +953,40 @@ impl App {
             }
             KeyCode::Char('c') => {
                 if let Some(b) = self.buffer.as_mut() {
-                    b.delete_selection();
+                    let deleted = b.delete_selection();
+                    if !deleted.is_empty() {
+                        self.clipboard.set(&deleted);
+                    }
                 }
                 self.switch_mode(Mode::Insert);
             }
             KeyCode::Char('y') => {
                 if let Some(b) = self.buffer.as_mut() {
                     let yanked = b.yank_selection();
+                    let synced = self.clipboard.set(&yanked);
+                    let suffix = if synced { " (OS clipboard)" } else { "" };
                     self.status_message =
-                        Some(format!("Yanked {} char(s)", yanked.chars().count()));
+                        Some(format!("Yanked {} char(s){suffix}", yanked.chars().count()));
                 }
                 if self.mode == Mode::Select {
                     self.switch_mode(Mode::Normal);
                 }
             }
             KeyCode::Char('p') => {
+                let os_text = self.clipboard.get();
                 if let Some(b) = self.buffer.as_mut() {
+                    if let Some(text) = os_text {
+                        b.register = text;
+                    }
                     b.paste_after();
                 }
             }
             KeyCode::Char('P') => {
+                let os_text = self.clipboard.get();
                 if let Some(b) = self.buffer.as_mut() {
+                    if let Some(text) = os_text {
+                        b.register = text;
+                    }
                     b.paste_before();
                 }
             }
@@ -725,9 +1024,45 @@ impl App {
             }
             return;
         }
+
+        // Handle active `[[` wiki-link autocomplete navigation before normal insert keys.
+        if let Some(lc) = self.link_complete.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.link_complete = None;
+                    return;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if !lc.items.is_empty() {
+                        lc.selected = (lc.selected + 1) % lc.items.len();
+                    }
+                    return;
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    if !lc.items.is_empty() {
+                        lc.selected = if lc.selected == 0 {
+                            lc.items.len() - 1
+                        } else {
+                            lc.selected - 1
+                        };
+                    }
+                    return;
+                }
+                KeyCode::Enter if !lc.items.is_empty() => {
+                    self.accept_link_completion();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
-            KeyCode::Esc => self.switch_mode(Mode::Normal),
+            KeyCode::Esc => {
+                self.link_complete = None;
+                self.switch_mode(Mode::Normal);
+            }
             KeyCode::Enter => {
+                self.link_complete = None;
                 if let Some(b) = self.buffer.as_mut() {
                     b.insert_newline();
                 }
@@ -736,44 +1071,148 @@ impl App {
                 if let Some(b) = self.buffer.as_mut() {
                     b.backspace();
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Delete => {
                 if let Some(b) = self.buffer.as_mut() {
                     b.delete_forward();
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Tab => {
                 if let Some(b) = self.buffer.as_mut() {
                     b.insert_str("  ");
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Left => {
                 if let Some(b) = self.buffer.as_mut() {
                     b.move_left(Mode::Insert);
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Right => {
                 if let Some(b) = self.buffer.as_mut() {
                     b.move_right(Mode::Insert);
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Up => {
+                let wrap_w = self.last_editor_text_width;
+                let soft_wrap = self.config.soft_wrap;
                 if let Some(b) = self.buffer.as_mut() {
-                    b.move_up(Mode::Insert);
+                    if soft_wrap && wrap_w > 0 {
+                        b.move_up_wrapped(Mode::Insert, wrap_w);
+                    } else {
+                        b.move_up(Mode::Insert);
+                    }
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Down => {
+                let wrap_w = self.last_editor_text_width;
+                let soft_wrap = self.config.soft_wrap;
                 if let Some(b) = self.buffer.as_mut() {
-                    b.move_down(Mode::Insert);
+                    if soft_wrap && wrap_w > 0 {
+                        b.move_down_wrapped(Mode::Insert, wrap_w);
+                    } else {
+                        b.move_down(Mode::Insert);
+                    }
                 }
+                self.refresh_link_completion();
             }
             KeyCode::Char(ch) => {
                 if let Some(b) = self.buffer.as_mut() {
                     b.insert_char(ch);
                 }
+                self.refresh_link_completion();
             }
             _ => {}
         }
+    }
+
+    pub fn refresh_link_completion(&mut self) {
+        let context = {
+            let Some(b) = self.buffer.as_ref() else {
+                self.link_complete = None;
+                return;
+            };
+            let head = b.selection.head.min(b.len_chars());
+            let line_idx = b.rope.char_to_line(head);
+            let line_start = b.rope.line_to_char(line_idx);
+            let prefix = b.rope.slice(line_start..head).to_string();
+            prefix.rfind("[[").and_then(|byte_open| {
+                let after = &prefix[byte_open + 2..];
+                if after.contains("]]") || after.contains('|') {
+                    return None;
+                }
+                let open_char = line_start + prefix[..byte_open].chars().count();
+                Some((open_char, after.to_string()))
+            })
+        };
+
+        let Some((open_char_idx, query)) = context else {
+            self.link_complete = None;
+            return;
+        };
+
+        let active_id = self.buffer.as_ref().map(|b| b.metadata.id.clone());
+        let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+        let pattern = Pattern::parse(&query, CaseMatching::Ignore, Normalization::Smart);
+        let mut scratch = Vec::new();
+        let mut scored: Vec<(u32, LinkCandidate)> = self
+            .graph
+            .notes()
+            .filter(|s| Some(&s.metadata.id) != active_id.as_ref())
+            .filter_map(|s| {
+                let score = if query.is_empty() {
+                    1
+                } else {
+                    scratch.clear();
+                    let hay = Utf32Str::new(&s.metadata.name, &mut scratch);
+                    pattern.score(hay, &mut matcher)?
+                };
+                Some((
+                    score,
+                    LinkCandidate {
+                        id: s.metadata.id.clone(),
+                        name: s.metadata.name.clone(),
+                        state: s.metadata.state,
+                    },
+                ))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let items: Vec<LinkCandidate> = scored.into_iter().take(8).map(|(_, c)| c).collect();
+        let selected = self
+            .link_complete
+            .as_ref()
+            .map_or(0, |lc| lc.selected.min(items.len().saturating_sub(1)));
+        self.link_complete = Some(LinkCompleteState {
+            open_char_idx,
+            query,
+            items,
+            selected,
+        });
+    }
+
+    pub fn accept_link_completion(&mut self) {
+        let Some(lc) = self.link_complete.take() else {
+            return;
+        };
+        let Some(choice) = lc.items.get(lc.selected) else {
+            return;
+        };
+        let Some(b) = self.buffer.as_mut() else {
+            return;
+        };
+        let replacement = match b.format {
+            NoteFormat::Markdown => format!("[[{}]]", choice.name),
+            NoteFormat::Org => format!("[[id:{}][{}]]", choice.id, choice.name),
+        };
+        let end = b.selection.head.min(b.len_chars());
+        b.selection = ix_core::Selection::new(lc.open_char_idx, end);
+        b.insert_str(&replacement);
     }
 
     fn handle_leader_key(&mut self, key: KeyEvent) {
@@ -790,6 +1229,8 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Char('i') => self.show_inspector = !self.show_inspector,
+            KeyCode::Char('e') => self.open_metadata_editor(),
+            KeyCode::Char('t') => self.open_tending_view(),
             KeyCode::Char('w') => {
                 self.save_current();
             }
@@ -1016,11 +1457,20 @@ impl App {
                 }
             },
             "rename" => self.rename_current(args),
+            "meta" => self.open_metadata_editor(),
+            "tag" => self.add_tags(args),
+            "untag" => self.remove_tags(args),
+            "project" => self.add_projects(args),
+            "unproject" => self.remove_projects(args),
+            "relate" => self.add_related(args),
+            "unrelate" => self.remove_related(args),
             "home" => {
                 self.reload_graph();
                 self.view = View::Homescreen;
                 self.mode = Mode::Normal;
             }
+            "tend" => self.open_tending_view(),
+            "e!" => self.reload_current_from_disk(),
             "find" => self.open_finder(),
             "inspector" => self.show_inspector = !self.show_inspector,
             "plugins" => self.overlay = Overlay::Plugins,
@@ -1036,6 +1486,430 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    pub fn open_metadata_editor(&mut self) {
+        if self.buffer.is_none() {
+            self.status_message = Some("Open a note first to edit metadata".into());
+            return;
+        }
+        self.meta_field = MetaField::Name;
+        self.meta_editing = false;
+        self.input.clear();
+        self.overlay = Overlay::MetadataEditor;
+    }
+
+    fn handle_metadata_key(&mut self, key: KeyEvent) {
+        if self.meta_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.meta_editing = false;
+                    self.input.clear();
+                }
+                KeyCode::Backspace => {
+                    self.input.pop();
+                }
+                KeyCode::Char(ch) => self.input.push(ch),
+                KeyCode::Enter => {
+                    let value = std::mem::take(&mut self.input);
+                    self.meta_editing = false;
+                    self.apply_meta_field_edit(self.meta_field, &value);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = Overlay::None;
+                self.input.clear();
+            }
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                self.meta_field = self.meta_field.next();
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                self.meta_field = self.meta_field.prev();
+            }
+            KeyCode::Char('h') | KeyCode::Left if self.meta_field == MetaField::State => {
+                if let Some(b) = self.buffer.as_ref() {
+                    let prev = match b.metadata.state {
+                        NoteState::Sandtrout => NoteState::Maker,
+                        NoteState::Sandworm => NoteState::Sandtrout,
+                        NoteState::Maker => NoteState::Sandworm,
+                    };
+                    self.set_current_state(prev);
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char(' ')
+                if self.meta_field == MetaField::State =>
+            {
+                if let Some(b) = self.buffer.as_ref() {
+                    let next = b.metadata.state.next();
+                    self.set_current_state(next);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('c') => {
+                if self.meta_field == MetaField::State {
+                    if let Some(b) = self.buffer.as_ref() {
+                        let next = b.metadata.state.next();
+                        self.set_current_state(next);
+                    }
+                    return;
+                }
+                let initial = self.current_meta_field_text(self.meta_field);
+                self.input = initial;
+                self.meta_editing = true;
+            }
+            KeyCode::Char('s') => {
+                self.save_current();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn current_meta_field_text(&self, field: MetaField) -> String {
+        let Some(buf) = self.buffer.as_ref() else {
+            return String::new();
+        };
+        match field {
+            MetaField::Name => buf.metadata.name.clone(),
+            MetaField::State => buf.metadata.state.display_name().to_string(),
+            MetaField::Projects => buf.metadata.projects.join(", "),
+            MetaField::Tags => buf.metadata.tags.join(", "),
+            MetaField::Related => buf
+                .metadata
+                .related
+                .iter()
+                .map(|id| {
+                    self.graph
+                        .get(id)
+                        .map(|s| s.metadata.name.clone())
+                        .unwrap_or_else(|| id.0.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    fn apply_meta_field_edit(&mut self, field: MetaField, raw: &str) {
+        match field {
+            MetaField::Name => self.rename_current(raw),
+            MetaField::State => {
+                if let Ok(state) = raw.parse::<NoteState>() {
+                    self.set_current_state(state);
+                }
+            }
+            MetaField::Projects => {
+                let items = parse_meta_list(raw, '@');
+                if let Some(b) = self.buffer.as_mut() {
+                    b.metadata.projects = items;
+                    b.dirty = true;
+                }
+                self.save_current();
+            }
+            MetaField::Tags => {
+                let items = parse_meta_list(raw, '#');
+                if let Some(b) = self.buffer.as_mut() {
+                    b.metadata.tags = items;
+                    b.dirty = true;
+                }
+                self.save_current();
+            }
+            MetaField::Related => {
+                let self_id = self.buffer.as_ref().map(|b| b.metadata.id.clone());
+                let mut resolved = Vec::new();
+                let mut unresolved = Vec::new();
+                for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(id) = self.graph.resolve_target(&LinkTarget::Title(token.into())) {
+                        if Some(&id) != self_id.as_ref() && !resolved.contains(&id) {
+                            resolved.push(id);
+                        }
+                    } else {
+                        unresolved.push(token.to_string());
+                    }
+                }
+                if let Some(b) = self.buffer.as_mut() {
+                    b.metadata.related = resolved;
+                    b.dirty = true;
+                }
+                self.save_current();
+                if !unresolved.is_empty() {
+                    self.status_message =
+                        Some(format!("Unresolved note(s): {}", unresolved.join(", ")));
+                }
+            }
+        }
+    }
+
+    pub fn add_tags(&mut self, raw: &str) {
+        let additions = parse_meta_list(raw, '#');
+        if additions.is_empty() {
+            self.status_message = Some("Usage: :tag <name> [...]".into());
+            return;
+        }
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        let mut added = 0usize;
+        for tag in additions {
+            if !b.metadata.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                b.metadata.tags.push(tag);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            b.dirty = true;
+            self.save_current();
+            self.status_message = Some(format!("Added {added} tag(s)"));
+        } else {
+            self.status_message = Some("Tag(s) already present".into());
+        }
+    }
+
+    pub fn remove_tags(&mut self, raw: &str) {
+        let targets = parse_meta_list(raw, '#');
+        if targets.is_empty() {
+            self.status_message = Some("Usage: :untag <name> [...]".into());
+            return;
+        }
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        let before = b.metadata.tags.len();
+        b.metadata
+            .tags
+            .retain(|t| !targets.iter().any(|r| t.eq_ignore_ascii_case(r)));
+        let removed = before - b.metadata.tags.len();
+        if removed > 0 {
+            b.dirty = true;
+            self.save_current();
+            self.status_message = Some(format!("Removed {removed} tag(s)"));
+        } else {
+            self.status_message = Some("No matching tag(s)".into());
+        }
+    }
+
+    pub fn add_projects(&mut self, raw: &str) {
+        let additions = parse_meta_list(raw, '@');
+        if additions.is_empty() {
+            self.status_message = Some("Usage: :project <name> [...]".into());
+            return;
+        }
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        let mut added = 0usize;
+        for proj in additions {
+            if !b
+                .metadata
+                .projects
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&proj))
+            {
+                b.metadata.projects.push(proj);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            b.dirty = true;
+            self.save_current();
+            self.status_message = Some(format!("Added {added} project(s)"));
+        } else {
+            self.status_message = Some("Project(s) already present".into());
+        }
+    }
+
+    pub fn remove_projects(&mut self, raw: &str) {
+        let targets = parse_meta_list(raw, '@');
+        if targets.is_empty() {
+            self.status_message = Some("Usage: :unproject <name> [...]".into());
+            return;
+        }
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        let before = b.metadata.projects.len();
+        b.metadata
+            .projects
+            .retain(|p| !targets.iter().any(|r| p.eq_ignore_ascii_case(r)));
+        let removed = before - b.metadata.projects.len();
+        if removed > 0 {
+            b.dirty = true;
+            self.save_current();
+            self.status_message = Some(format!("Removed {removed} project(s)"));
+        } else {
+            self.status_message = Some("No matching project(s)".into());
+        }
+    }
+
+    pub fn add_related(&mut self, raw: &str) {
+        let query = raw.trim();
+        if query.is_empty() {
+            self.status_message = Some("Usage: :relate <id-or-title>".into());
+            return;
+        }
+        let Some(target_id) = self
+            .graph
+            .resolve_target(&LinkTarget::Title(query.to_string()))
+        else {
+            self.status_message = Some(format!("Note not found: {query}"));
+            return;
+        };
+        let target_name = self
+            .graph
+            .get(&target_id)
+            .map(|s| s.metadata.name.clone())
+            .unwrap_or_else(|| target_id.0.clone());
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        if b.metadata.id == target_id {
+            self.status_message = Some("Cannot relate a note to itself".into());
+            return;
+        }
+        if b.metadata.related.contains(&target_id) {
+            self.status_message = Some(format!("Already related to {target_name}"));
+            return;
+        }
+        b.metadata.related.push(target_id);
+        b.dirty = true;
+        self.save_current();
+        self.status_message = Some(format!("Related to {target_name}"));
+    }
+
+    pub fn remove_related(&mut self, raw: &str) {
+        let query = raw.trim();
+        if query.is_empty() {
+            self.status_message = Some("Usage: :unrelate <id-or-title>".into());
+            return;
+        }
+        let resolved = self
+            .graph
+            .resolve_target(&LinkTarget::Title(query.to_string()))
+            .unwrap_or_else(|| NoteId(query.to_string()));
+        let Some(b) = self.buffer.as_mut() else {
+            self.status_message = Some("No open note".into());
+            return;
+        };
+        let before = b.metadata.related.len();
+        b.metadata.related.retain(|id| *id != resolved);
+        if b.metadata.related.len() < before {
+            b.dirty = true;
+            self.save_current();
+            self.status_message = Some(format!("Unlinked {query}"));
+        } else {
+            self.status_message = Some(format!("Not related to {query}"));
+        }
+    }
+
+    pub fn open_tending_view(&mut self) {
+        self.reload_graph();
+        self.tend_selected = 0;
+        self.view = View::Tending;
+        self.mode = Mode::Normal;
+        self.overlay = Overlay::None;
+    }
+
+    pub fn current_tend_list_len(&self) -> usize {
+        match self.tend_tab {
+            TendTab::Stale => self
+                .graph
+                .stale_sandtrout(self.stale_days_threshold, ix_core::now_timestamp())
+                .len(),
+            TendTab::Orphans => self.graph.orphans().len(),
+            TendTab::Promotions => self.graph.promotion_suggestions().len(),
+            TendTab::Tags => self.graph.all_tags().len(),
+            TendTab::Projects => self.graph.all_projects().len(),
+        }
+    }
+
+    fn handle_tend_key(&mut self, key: KeyEvent) {
+        let len = self.current_tend_list_len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.view = if self.buffer.is_some() {
+                    View::Editor
+                } else {
+                    View::Homescreen
+                };
+            }
+            KeyCode::Char(':') => {
+                self.input.clear();
+                self.overlay = Overlay::CommandPrompt;
+            }
+            KeyCode::Char(' ') => self.overlay = Overlay::LeaderMenu,
+            KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => {
+                self.tend_tab = self.tend_tab.next();
+                self.tend_selected = 0;
+            }
+            KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => {
+                self.tend_tab = self.tend_tab.prev();
+                self.tend_selected = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.tend_selected = (self.tend_selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.tend_selected = self.tend_selected.saturating_sub(1);
+            }
+            KeyCode::Enter => match self.tend_tab {
+                TendTab::Stale => {
+                    let id = self
+                        .graph
+                        .stale_sandtrout(self.stale_days_threshold, ix_core::now_timestamp())
+                        .get(self.tend_selected)
+                        .map(|(s, _)| s.metadata.id.clone());
+                    if let Some(id) = id {
+                        self.open_note_id(&id);
+                    }
+                }
+                TendTab::Orphans => {
+                    let id = self
+                        .graph
+                        .orphans()
+                        .get(self.tend_selected)
+                        .map(|s| s.metadata.id.clone());
+                    if let Some(id) = id {
+                        self.open_note_id(&id);
+                    }
+                }
+                TendTab::Promotions => {
+                    let id = self
+                        .graph
+                        .promotion_suggestions()
+                        .get(self.tend_selected)
+                        .map(|(s, _)| s.metadata.id.clone());
+                    if let Some(id) = id {
+                        self.open_note_id(&id);
+                    }
+                }
+                TendTab::Tags => {
+                    if let Some((tag, _)) = self.graph.all_tags().get(self.tend_selected) {
+                        let filter = format!("#{tag}");
+                        self.open_finder();
+                        self.input = filter;
+                        self.refresh_finder();
+                    }
+                }
+                TendTab::Projects => {
+                    if let Some((proj, _)) = self.graph.all_projects().get(self.tend_selected) {
+                        let filter = format!("@{proj}");
+                        self.open_finder();
+                        self.input = filter;
+                        self.refresh_finder();
+                    }
+                }
+            },
+            _ => {}
         }
     }
 
@@ -1079,4 +1953,15 @@ fn parse_new_note_args(input: &str) -> (&str, Option<NoteFormat>) {
     } else {
         (trimmed, None)
     }
+}
+
+fn parse_meta_list(raw: &str, prefix: char) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let clean = token.trim().trim_start_matches(prefix);
+        if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(clean)) {
+            out.push(clean.to_string());
+        }
+    }
+    out
 }

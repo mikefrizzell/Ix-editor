@@ -1,4 +1,4 @@
-use crate::app::{App, HomeSection, Overlay, View};
+use crate::app::{App, HomeSection, MetaField, Overlay, TendTab, View};
 use crate::highlight::{Palette, style_line};
 use ix_core::{Mode, NoteState};
 use ratatui::Frame;
@@ -17,9 +17,18 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match app.view {
         View::Homescreen => render_homescreen(frame, app, chunks[0]),
         View::Editor => render_editor(frame, app, chunks[0]),
+        View::Tending => render_tending_view(frame, app, chunks[0]),
     }
 
     render_statusline(frame, app, chunks[1]);
+
+    if app.overlay == Overlay::None
+        && app.view == View::Editor
+        && app.mode == Mode::Insert
+        && app.link_complete.is_some()
+    {
+        render_link_completion(frame, app, chunks[0]);
+    }
 
     match app.overlay {
         Overlay::None => {}
@@ -29,6 +38,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Overlay::NewNotePrompt => render_prompt(frame, area, "New note (.md/.org): ", &app.input),
         Overlay::Finder => render_finder(frame, app, area),
         Overlay::Plugins => render_plugins_modal(frame, app, area),
+        Overlay::MetadataEditor => render_metadata_editor(frame, app, area),
     }
 }
 
@@ -254,7 +264,7 @@ fn render_homescreen(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     let hints = Paragraph::new(
-        "  n: new  f: find  Tab: section  j/k: move  Enter: open  P: promote to Maker  p: plugins  <Space>: menu  q: quit",
+        "  n: new  f: find  t: tend  Tab: section  j/k: move  Enter: open  P: promote  p: plugins  <Space>: menu  q: quit",
     )
     .style(Style::default().fg(Palette::MUTED));
     frame.render_widget(hints, outer[2]);
@@ -329,6 +339,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         0
     };
+    app.last_editor_text_width = inner.width.saturating_sub(gutter_w) as usize;
 
     let total_lines = buf.rope.len_lines().max(1);
     let sel = buf.selection.clamped(buf.len_chars());
@@ -396,6 +407,7 @@ fn render_inspector(frame: &mut Frame, app: &App, area: Rect) {
     let id = &meta.id;
     let outgoing = app.graph.outgoing(id);
     let backlinks = app.graph.backlinks(id);
+    let mentions = app.graph.unlinked_mentions(id);
 
     let mut lines = vec![
         Line::from(vec![
@@ -497,6 +509,29 @@ fn render_inspector(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Mentions ({})", mentions.len()),
+        Style::default()
+            .fg(Palette::WARN)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if mentions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (none)",
+            Style::default().fg(Palette::MUTED),
+        )));
+    } else {
+        for src_id in mentions.iter().take(5) {
+            let name = app
+                .graph
+                .get(src_id)
+                .map(|s| s.metadata.name.as_str())
+                .unwrap_or(src_id.as_str());
+            lines.push(Line::from(format!("  ? {name}")));
+        }
+    }
+
     let total_links = app.graph.connection_count(id);
     if meta.state == NoteState::Sandworm && total_links >= app.graph.maker_link_threshold {
         lines.push(Line::from(""));
@@ -511,6 +546,12 @@ fn render_inspector(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Palette::MUTED),
         )));
     }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "<Space>e to edit metadata",
+        Style::default().fg(Palette::MUTED),
+    )));
 
     let widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
@@ -602,7 +643,7 @@ fn render_prompt(frame: &mut Frame, area: Rect, prefix: &str, input: &str) {
 
 fn render_leader_menu(frame: &mut Frame, area: Rect) {
     let width = 34.min(area.width.saturating_sub(4));
-    let height = 10.min(area.height.saturating_sub(2));
+    let height = 12.min(area.height.saturating_sub(2));
     let rect = Rect::new(
         area.right().saturating_sub(width + 1),
         area.bottom().saturating_sub(height + 2),
@@ -614,7 +655,9 @@ fn render_leader_menu(frame: &mut Frame, area: Rect) {
         "f / s  Find & filter notes",
         "n      New Sandtrout note",
         "h      Homescreen",
+        "t      Tending / filter views",
         "i      Toggle inspector",
+        "e      Edit metadata",
         "m      Cycle note state",
         "w      Save current note",
         "p      Plugins list",
@@ -718,6 +761,363 @@ fn render_plugins_modal(frame: &mut Frame, app: &App, area: Rect) {
             .title(" Loaded Plugins (Esc/Enter to close) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Palette::SAND)),
+    );
+    frame.render_widget(list, rect);
+}
+
+fn render_metadata_editor(frame: &mut Frame, app: &App, area: Rect) {
+    let rect = centered_rect(68, 52, area);
+    frame.render_widget(Clear, rect);
+
+    let Some(buf) = app.buffer.as_ref() else {
+        return;
+    };
+    let meta = &buf.metadata;
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(7),
+            Constraint::Length(1),
+        ])
+        .split(rect);
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled("ID: ", Style::default().fg(Palette::MUTED)),
+        Span::raw(meta.id.as_str()),
+        Span::styled("   Date: ", Style::default().fg(Palette::MUTED)),
+        Span::raw(meta.formatted_date()),
+        Span::styled(
+            format!("   [{}]", buf.format.short_label()),
+            Style::default().fg(Palette::MUTED),
+        ),
+    ]))
+    .block(
+        Block::default()
+            .title(" Edit Metadata ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Palette::SAND)),
+    );
+    frame.render_widget(header, chunks[0]);
+
+    let items: Vec<ListItem> = MetaField::ALL
+        .iter()
+        .map(|&field| {
+            let selected = app.meta_field == field;
+            let editing_this = selected && app.meta_editing;
+            let value_text = if editing_this {
+                app.input.clone()
+            } else {
+                let raw = app.current_meta_field_text(field);
+                if raw.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    raw
+                }
+            };
+            let label_style = if selected {
+                Style::default()
+                    .fg(Palette::SAND)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Palette::MUTED)
+            };
+            let val_style = if field == MetaField::State && !editing_this {
+                Style::default()
+                    .fg(state_color(meta.state))
+                    .add_modifier(Modifier::BOLD)
+            } else if selected {
+                Style::default().bg(Palette::SELECTION_BG)
+            } else {
+                Style::default()
+            };
+            let mut spans = vec![
+                Span::styled(format!("{:<10}", field.label()), label_style),
+                Span::styled(value_text, val_style),
+            ];
+            if editing_this {
+                spans.push(Span::styled(" ", Style::default().bg(Palette::CURSOR_BG)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM)
+            .border_style(Style::default().fg(Palette::MUTED)),
+    );
+    frame.render_widget(list, chunks[1]);
+
+    let hint_text = if app.meta_editing {
+        " Enter: apply & save  Esc: cancel"
+    } else {
+        " j/k: field  Enter/i: edit  h/l: cycle state  s: save  Esc: close"
+    };
+    let hint = Paragraph::new(hint_text).style(Style::default().fg(Palette::MUTED));
+    frame.render_widget(hint, chunks[2]);
+}
+
+fn render_tending_view(frame: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let tab_spans: Vec<Span> = TendTab::ALL
+        .iter()
+        .flat_map(|&tab| {
+            let active = app.tend_tab == tab;
+            let style = if active {
+                Style::default()
+                    .fg(Palette::CURSOR_FG)
+                    .bg(Palette::SPICE_BLUE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Palette::MUTED)
+            };
+            vec![
+                Span::styled(format!(" {} ", tab.label()), style),
+                Span::raw(" "),
+            ]
+        })
+        .collect();
+    let tabs = Paragraph::new(Line::from(tab_spans)).block(
+        Block::default()
+            .title(" Tending Views ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Palette::SPICE_BLUE)),
+    );
+    frame.render_widget(tabs, chunks[0]);
+
+    let items: Vec<ListItem> = match app.tend_tab {
+        TendTab::Stale => {
+            let stale = app
+                .graph
+                .stale_sandtrout(app.stale_days_threshold, ix_core::now_timestamp());
+            if stale.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    format!(
+                        "No Sandtrout notes older than {} day(s)",
+                        app.stale_days_threshold
+                    ),
+                    Style::default().fg(Palette::MUTED),
+                )))]
+            } else {
+                stale
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (s, days))| {
+                        let st = if idx == app.tend_selected {
+                            Style::default()
+                                .bg(Palette::SELECTION_BG)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled("◌ ", Style::default().fg(Palette::SAND)),
+                            Span::styled(s.metadata.name.clone(), st),
+                            Span::styled(
+                                format!("  ({days}d untouched)"),
+                                Style::default().fg(Palette::MUTED),
+                            ),
+                        ]))
+                    })
+                    .collect()
+            }
+        }
+        TendTab::Orphans => {
+            let orphans = app.graph.orphans();
+            if orphans.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    "No orphaned notes — everything is linked",
+                    Style::default().fg(Palette::CHECKBOX),
+                )))]
+            } else {
+                orphans
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let st = if idx == app.tend_selected {
+                            Style::default()
+                                .bg(Palette::SELECTION_BG)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!("{} ", s.metadata.state.glyph()),
+                                Style::default().fg(state_color(s.metadata.state)),
+                            ),
+                            Span::styled(s.metadata.name.clone(), st),
+                        ]))
+                    })
+                    .collect()
+            }
+        }
+        TendTab::Promotions => {
+            let promos = app.graph.promotion_suggestions();
+            if promos.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    format!(
+                        "No Sandworm notes with ≥{} links yet",
+                        app.graph.maker_link_threshold
+                    ),
+                    Style::default().fg(Palette::MUTED),
+                )))]
+            } else {
+                promos
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (s, count))| {
+                        let st = if idx == app.tend_selected {
+                            Style::default()
+                                .bg(Palette::SELECTION_BG)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled("◐ ", Style::default().fg(Palette::TERRACOTTA)),
+                            Span::styled(s.metadata.name.clone(), st),
+                            Span::styled(
+                                format!("  ({count} links → Maker)"),
+                                Style::default().fg(Palette::SPICE_BLUE),
+                            ),
+                        ]))
+                    })
+                    .collect()
+            }
+        }
+        TendTab::Tags => {
+            let tags = app.graph.all_tags();
+            if tags.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    "No tags yet — add one with :tag or <Space>e",
+                    Style::default().fg(Palette::MUTED),
+                )))]
+            } else {
+                tags.iter()
+                    .enumerate()
+                    .map(|(idx, (tag, count))| {
+                        let st = if idx == app.tend_selected {
+                            Style::default()
+                                .bg(Palette::SELECTION_BG)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("#{tag}"), st.fg(Palette::TAG)),
+                            Span::styled(
+                                format!("  ({count} note(s))"),
+                                Style::default().fg(Palette::MUTED),
+                            ),
+                        ]))
+                    })
+                    .collect()
+            }
+        }
+        TendTab::Projects => {
+            let projs = app.graph.all_projects();
+            if projs.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    "No projects yet — add one with :project or <Space>e",
+                    Style::default().fg(Palette::MUTED),
+                )))]
+            } else {
+                projs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (proj, count))| {
+                        let st = if idx == app.tend_selected {
+                            Style::default()
+                                .bg(Palette::SELECTION_BG)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("@{proj}"), st.fg(Palette::HEADING)),
+                            Span::styled(
+                                format!("  ({count} note(s))"),
+                                Style::default().fg(Palette::MUTED),
+                            ),
+                        ]))
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Palette::MUTED)),
+    );
+    frame.render_widget(list, chunks[1]);
+
+    let hint = Paragraph::new(
+        "  Tab/h/l: switch view  j/k: move  Enter: open note or filter  Esc/q: back",
+    )
+    .style(Style::default().fg(Palette::MUTED));
+    frame.render_widget(hint, chunks[2]);
+}
+
+fn render_link_completion(frame: &mut Frame, app: &App, editor_area: Rect) {
+    let Some(lc) = app.link_complete.as_ref() else {
+        return;
+    };
+    let width = 42.min(editor_area.width.saturating_sub(4));
+    let height = (lc.items.len().max(1) + 2).min(10) as u16;
+    let rect = Rect::new(
+        editor_area.x + 2,
+        editor_area.bottom().saturating_sub(height + 1),
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+
+    let items: Vec<ListItem> = if lc.items.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No matching notes",
+            Style::default().fg(Palette::MUTED),
+        ))]
+    } else {
+        lc.items
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let st = if idx == lc.selected {
+                    Style::default()
+                        .bg(Palette::SELECTION_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", c.state.glyph()),
+                        Style::default().fg(state_color(c.state)),
+                    ),
+                    Span::styled(c.name.clone(), st),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(items).block(
+        Block::default()
+            .title(format!(" Link [[{} ", lc.query))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Palette::SPICE_BLUE)),
     );
     frame.render_widget(list, rect);
 }

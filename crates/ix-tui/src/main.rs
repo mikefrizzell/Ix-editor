@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod config;
 mod highlight;
 mod ui;
@@ -17,7 +18,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> Result<()> {
     let config = Config::load();
@@ -67,8 +68,14 @@ fn main() -> Result<()> {
 
 fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     let mut last_shape = None;
+    let mut last_watch = Instant::now();
 
     while !app.should_quit {
+        if last_watch.elapsed() >= Duration::from_secs(1) {
+            app.poll_external_changes();
+            last_watch = Instant::now();
+        }
+
         let desired_shape = match app.mode.cursor_shape() {
             CursorShape::Block => SetCursorStyle::SteadyBlock,
             CursorShape::Bar => SetCursorStyle::SteadyBar,
@@ -172,6 +179,133 @@ mod tests {
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
         let buf = format!("{:?}", terminal.backend().buffer());
         assert!(buf.contains("INSERT"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_commands_and_modal_update_note_and_inspector() {
+        let dir = make_temp_garden("metadata");
+        let mut app = App::new(&dir, Config::default()).unwrap();
+
+        let alpha = app
+            .store
+            .create("Alpha", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        let mut beta = app
+            .store
+            .create("Beta", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        beta.body = "Mentions Alpha without brackets.\n".into();
+        app.store.save(&beta).unwrap();
+        app.reload_graph();
+
+        app.open_note_id(&alpha.metadata.id);
+        app.exec_command("tag #rust pkm");
+        app.exec_command("project @ix");
+        app.exec_command("relate Beta");
+
+        let reloaded = app.store.load_path(alpha.path.as_ref().unwrap()).unwrap();
+        assert_eq!(reloaded.metadata.tags, vec!["rust", "pkm"]);
+        assert_eq!(reloaded.metadata.projects, vec!["ix"]);
+        assert_eq!(reloaded.metadata.related, vec![beta.metadata.id.clone()]);
+
+        app.exec_command("untag rust");
+        app.exec_command("unproject ix");
+        app.exec_command("unrelate Beta");
+        let reloaded = app.store.load_path(alpha.path.as_ref().unwrap()).unwrap();
+        assert_eq!(reloaded.metadata.tags, vec!["pkm"]);
+        assert!(reloaded.metadata.projects.is_empty());
+        assert!(reloaded.metadata.related.is_empty());
+
+        // After unrelating, Beta should now show up as an unlinked mention in the Inspector.
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let rendered = format!("{:?}", terminal.backend().buffer());
+        assert!(rendered.contains("Mentions (1)"));
+        assert!(rendered.contains("Beta"));
+
+        // Open interactive Metadata Editor overlay and verify it renders.
+        app.exec_command("meta");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let modal = format!("{:?}", terminal.backend().buffer());
+        assert!(modal.contains("Edit Metadata"));
+        assert!(modal.contains("Projects"));
+        assert!(modal.contains("Tags"));
+        assert!(modal.contains("Related"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autocomplete_tending_watcher_and_export_plugin_work() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = make_temp_garden("phase34");
+        let mut app = App::new(&dir, Config::default()).unwrap();
+
+        let alpha = app
+            .store
+            .create("Alpha", NoteFormat::Markdown, NoteState::Maker)
+            .unwrap();
+        let beta = app
+            .store
+            .create("Beta Note", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        app.watcher.record_self_write(alpha.path.as_ref().unwrap());
+        app.watcher.record_self_write(beta.path.as_ref().unwrap());
+        app.reload_graph();
+
+        // 1. `[[` autocomplete in Insert mode
+        app.open_note_id(&alpha.metadata.id);
+        app.switch_mode(ix_core::Mode::Insert);
+        for ch in ['[', '[', 'B', 'e'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.link_complete.is_some());
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let popup = format!("{:?}", terminal.backend().buffer());
+        assert!(popup.contains("Beta Note"));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.buffer
+                .as_ref()
+                .unwrap()
+                .text()
+                .contains("[[Beta Note]]")
+        );
+        assert!(app.link_complete.is_none());
+
+        // 2. Rename rewrites incoming links
+        app.exec_command("rename Gamma");
+        assert!(app.buffer.as_ref().unwrap().metadata.name == "Gamma");
+
+        // 3. External change detection (clean reload vs dirty conflict)
+        let ext_path = app.buffer.as_ref().unwrap().path.clone().unwrap();
+        app.buffer.as_mut().unwrap().dirty = false;
+        let orig = fs::read_to_string(&ext_path).unwrap();
+        fs::write(&ext_path, format!("{orig}\nExternal line added.\n")).unwrap();
+        app.poll_external_changes();
+        assert!(
+            app.buffer
+                .as_ref()
+                .unwrap()
+                .text()
+                .contains("External line")
+        );
+
+        // 4. Tending view renders cleanly
+        app.exec_command("tend");
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let tend = format!("{:?}", terminal.backend().buffer());
+        assert!(tend.contains("Tending Views"));
+        assert!(tend.contains("Stale Sandtrout"));
+
+        // 5. Exporter plugin writes DOT and HTML files
+        app.exec_command("export-graph dot");
+        assert!(dir.join("garden-graph.dot").exists());
+        app.exec_command("export-makers");
+        assert!(dir.join("makers.html").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
