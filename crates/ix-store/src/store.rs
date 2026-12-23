@@ -1,4 +1,4 @@
-use crate::links::{extract_markdown_links, extract_org_links};
+use crate::links::{extract_markdown_links, extract_org_links, rewrite_links_in_body};
 use crate::markdown::{parse_markdown, serialize_markdown};
 use crate::org::{parse_org, serialize_org};
 use crate::slug::unique_note_path;
@@ -163,6 +163,59 @@ impl GardenStore {
         Ok(new_path)
     }
 
+    /// Renames a note's title and clean-slug filename while keeping its immutable `id`,
+    /// and rewrites matching title/file links in other notes inside the flat directory.
+    /// Returns `(new_path, rewritten_note_paths)`.
+    pub fn rename_and_rewrite(
+        &self,
+        note: &mut Note,
+        new_name: &str,
+    ) -> StoreResult<(PathBuf, Vec<PathBuf>)> {
+        let old_title = note.metadata.name.clone();
+        let old_stem = note
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let new_path = self.rename(note, new_name)?;
+        let new_stem = new_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut updated_paths = Vec::new();
+        if !old_title.eq_ignore_ascii_case(&note.metadata.name)
+            || !old_stem.eq_ignore_ascii_case(&new_stem)
+        {
+            let (summaries, _) = self.scan()?;
+            for summary in summaries {
+                if summary.path == new_path || summary.metadata.id == note.metadata.id {
+                    continue;
+                }
+                let Ok(mut other) = self.load_path(&summary.path) else {
+                    continue;
+                };
+                let (new_body, count) = rewrite_links_in_body(
+                    &other.body,
+                    &old_title,
+                    &old_stem,
+                    &note.metadata.name,
+                    &new_stem,
+                );
+                if count > 0 {
+                    other.body = new_body;
+                    self.save(&other)?;
+                    updated_paths.push(summary.path);
+                }
+            }
+        }
+
+        Ok((new_path, updated_paths))
+    }
+
     fn unique_id(&self, base: NoteId) -> StoreResult<NoteId> {
         let (existing, _) = self.scan()?;
         if !existing.iter().any(|s| s.metadata.id == base) {
@@ -249,6 +302,32 @@ mod tests {
         let reloaded = store.load_path(&new_path).unwrap();
         assert_eq!(reloaded.metadata.id, original_id);
         assert_eq!(reloaded.metadata.name, "Refined Concept");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_rewrite_updates_incoming_links() {
+        let dir = temp_garden("rewrite");
+        let store = GardenStore::open(&dir).unwrap();
+
+        let mut target = store
+            .create("Old Name", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        let mut referrer = store
+            .create("Referrer", NoteFormat::Markdown, NoteState::Sandworm)
+            .unwrap();
+        referrer.body = "Links to [[Old Name]] and [[old-name|here]].\n".into();
+        store.save(&referrer).unwrap();
+
+        let (_new_path, rewritten) = store.rename_and_rewrite(&mut target, "New Name").unwrap();
+        assert_eq!(rewritten.len(), 1);
+
+        let ref_reloaded = store.load_path(referrer.path.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            ref_reloaded.body,
+            "Links to [[New Name]] and [[new-name|here]].\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
