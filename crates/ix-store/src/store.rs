@@ -74,6 +74,7 @@ impl GardenStore {
                         format,
                         metadata: note.metadata,
                         inline_links,
+                        body_lower: note.body.to_ascii_lowercase(),
                     });
                 }
                 Err(err) => {

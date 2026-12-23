@@ -142,6 +142,68 @@ impl Buffer {
         self.move_vertical(1, mode);
     }
 
+    /// Moves up by one soft-wrapped visual row for a pane width of `wrap_width` terminal columns.
+    pub fn move_up_wrapped(&mut self, mode: Mode, wrap_width: usize) {
+        self.move_vertical_wrapped(-1, mode, wrap_width);
+    }
+
+    /// Moves down by one soft-wrapped visual row for a pane width of `wrap_width` terminal columns.
+    pub fn move_down_wrapped(&mut self, mode: Mode, wrap_width: usize) {
+        self.move_vertical_wrapped(1, mode, wrap_width);
+    }
+
+    fn move_vertical_wrapped(&mut self, delta: isize, mode: Mode, wrap_width: usize) {
+        let width = wrap_width.max(1);
+        let head = self.selection.head.min(self.len_chars());
+        let line_idx = self.rope.char_to_line(head);
+        let line_start = self.rope.line_to_char(line_idx);
+        let line_text = line_without_newline(&self.rope, line_idx);
+        let segments = visual_wrap_segments(&line_text, width);
+
+        let local_char = head.saturating_sub(line_start);
+        let (cur_seg, cur_col) = segment_and_col(&line_text, &segments, local_char);
+        let target_col = match self.sticky_col {
+            Some(c) => c,
+            None => {
+                self.sticky_col = Some(cur_col);
+                cur_col
+            }
+        };
+
+        let next_seg = cur_seg as isize + delta;
+        if next_seg >= 0 && (next_seg as usize) < segments.len() {
+            let (s_start, s_end) = segments[next_seg as usize];
+            let offset = col_to_char_in_range(&line_text, s_start, s_end, target_col);
+            self.move_head(line_start + offset, mode);
+            return;
+        }
+
+        let line_count = self.rope.len_lines().max(1);
+        let target_line = if delta < 0 {
+            if line_idx == 0 {
+                self.move_head(line_start, mode);
+                return;
+            }
+            line_idx - 1
+        } else if line_idx + 1 >= line_count {
+            self.move_head(line_start + line_text.chars().count(), mode);
+            return;
+        } else {
+            line_idx + 1
+        };
+
+        let t_start = self.rope.line_to_char(target_line);
+        let t_text = line_without_newline(&self.rope, target_line);
+        let t_segments = visual_wrap_segments(&t_text, width);
+        let (s_start, s_end) = if delta < 0 {
+            *t_segments.last().unwrap_or(&(0, 0))
+        } else {
+            *t_segments.first().unwrap_or(&(0, 0))
+        };
+        let offset = col_to_char_in_range(&t_text, s_start, s_end, target_col);
+        self.move_head(t_start + offset, mode);
+    }
+
     fn move_vertical(&mut self, delta: isize, mode: Mode) {
         let head = self.selection.head.min(self.len_chars());
         let line_idx = self.rope.char_to_line(head);
@@ -540,6 +602,63 @@ fn line_without_newline(rope: &Rope, line_idx: usize) -> String {
     s.trim_end_matches(['\n', '\r']).to_string()
 }
 
+/// Splits a logical line into half-open char-offset ranges matching character-width wrapping.
+pub fn visual_wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let max_w = width.max(1);
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut cur_char = 0usize;
+    let mut acc_w = 0usize;
+
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let gw = UnicodeWidthStr::width(g);
+        if acc_w > 0 && acc_w + gw > max_w {
+            segments.push((seg_start, cur_char));
+            seg_start = cur_char;
+            acc_w = 0;
+        }
+        cur_char += g_chars;
+        acc_w += gw;
+    }
+    segments.push((seg_start, cur_char));
+    segments
+}
+
+fn segment_and_col(line: &str, segments: &[(usize, usize)], local_char: usize) -> (usize, usize) {
+    let seg_idx = segments
+        .iter()
+        .position(|&(s, e)| local_char >= s && local_char < e)
+        .unwrap_or_else(|| segments.len().saturating_sub(1));
+    let (s_start, _) = segments[seg_idx];
+    let chars: Vec<char> = line.chars().collect();
+    let slice: String = chars[s_start..local_char.min(chars.len())].iter().collect();
+    (seg_idx, UnicodeWidthStr::width(slice.as_str()))
+}
+
+fn col_to_char_in_range(
+    line: &str,
+    start_char: usize,
+    end_char: usize,
+    target_col: usize,
+) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let end = end_char.min(chars.len());
+    let start = start_char.min(end);
+    let slice: String = chars[start..end].iter().collect();
+    let mut acc_w = 0usize;
+    let mut offset = 0usize;
+    for g in slice.graphemes(true) {
+        let gw = UnicodeWidthStr::width(g);
+        if acc_w + gw > target_col {
+            break;
+        }
+        acc_w += gw;
+        offset += g.chars().count();
+    }
+    start + offset
+}
+
 fn prev_grapheme_boundary(rope: &Rope, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
@@ -655,5 +774,19 @@ mod tests {
         assert_eq!(buf.selection.range(), (13, 17));
         assert!(buf.find_next("dune"));
         assert_eq!(buf.selection.range(), (0, 4));
+    }
+
+    #[test]
+    fn wrapped_vertical_motion_moves_across_visual_rows() {
+        let mut buf = sample_buffer("abcdefghijkl\nxyz");
+        buf.selection = Selection::point(1); // 'b' on row 0 (width 5 -> "abcde", "fghij", "kl")
+        buf.move_down_wrapped(Mode::Normal, 5);
+        assert_eq!(buf.selection.head, 6); // 'g'
+        buf.move_down_wrapped(Mode::Normal, 5);
+        assert_eq!(buf.selection.head, 11); // 'l'
+        buf.move_down_wrapped(Mode::Normal, 5);
+        assert_eq!(buf.rope.char(buf.selection.head), 'y');
+        buf.move_up_wrapped(Mode::Normal, 5);
+        assert_eq!(buf.selection.head, 11); // 'l'
     }
 }

@@ -22,6 +22,8 @@ pub struct NoteSummary {
     pub format: NoteFormat,
     pub metadata: NoteMetadata,
     pub inline_links: Vec<LinkRef>,
+    /// Lowercased note body used for fast unlinked-mention queries without re-reading disk.
+    pub body_lower: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -261,6 +263,82 @@ impl GardenGraph {
             .map(|(k, v)| (k.as_str(), v.len()))
             .collect()
     }
+
+    /// Returns `Sandtrout` notes untouched for at least `min_age_days` days, oldest first.
+    pub fn stale_sandtrout(
+        &self,
+        min_age_days: i64,
+        now: jiff::Timestamp,
+    ) -> Vec<(&NoteSummary, i64)> {
+        let now_secs = now.as_second();
+        let mut out: Vec<(&NoteSummary, i64)> = self
+            .notes
+            .values()
+            .filter(|s| s.metadata.state == NoteState::Sandtrout)
+            .filter_map(|s| {
+                let last = s.metadata.updated.unwrap_or(s.metadata.date);
+                let age_days = (now_secs - last.as_second()).max(0) / 86_400;
+                (age_days >= min_age_days).then_some((s, age_days))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.metadata.name.cmp(&b.0.metadata.name))
+        });
+        out
+    }
+
+    /// Returns IDs of other notes whose body mentions `target_id`'s title on word boundaries,
+    /// excluding notes already connected via outgoing links or backlinks.
+    pub fn unlinked_mentions(&self, target_id: &NoteId) -> Vec<NoteId> {
+        let Some(target) = self.notes.get(target_id) else {
+            return Vec::new();
+        };
+        let needle = target.metadata.name.trim().to_ascii_lowercase();
+        if needle.chars().count() < 3 {
+            return Vec::new();
+        }
+
+        let mut connected: BTreeSet<&NoteId> = BTreeSet::new();
+        connected.insert(target_id);
+        if let Some(out) = self.outgoing.get(target_id) {
+            connected.extend(out.iter());
+        }
+        if let Some(inc) = self.backlinks.get(target_id) {
+            connected.extend(inc.iter());
+        }
+
+        let mut mentions: Vec<NoteId> = self
+            .notes
+            .iter()
+            .filter(|(id, _)| !connected.contains(id))
+            .filter(|(_, summary)| contains_whole_phrase(&summary.body_lower, &needle))
+            .map(|(id, _)| id.clone())
+            .collect();
+        mentions.sort();
+        mentions
+    }
+}
+
+fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -274,6 +352,17 @@ mod tests {
         state: NoteState,
         related: &[&str],
         inline: &[&str],
+    ) -> NoteSummary {
+        make_summary_with_body(id, name, state, related, inline, "")
+    }
+
+    fn make_summary_with_body(
+        id: &str,
+        name: &str,
+        state: NoteState,
+        related: &[&str],
+        inline: &[&str],
+        body: &str,
     ) -> NoteSummary {
         let mut meta = NoteMetadata::new(NoteId(id.into()), name, now_timestamp(), state);
         meta.related = related.iter().map(|s| NoteId((*s).into())).collect();
@@ -290,6 +379,7 @@ mod tests {
             format: NoteFormat::Markdown,
             metadata: meta,
             inline_links,
+            body_lower: body.to_ascii_lowercase(),
         }
     }
 
@@ -316,5 +406,41 @@ mod tests {
         assert_eq!(promo.len(), 1);
         assert_eq!(promo[0].0.metadata.name, "Alpha");
         assert_eq!(promo[0].1, 2);
+    }
+
+    #[test]
+    fn finds_unlinked_mentions_on_word_boundaries() {
+        let summaries = vec![
+            make_summary_with_body("1", "Arrakis", NoteState::Maker, &[], &[], "Home of spice."),
+            make_summary_with_body(
+                "2",
+                "Ecology",
+                NoteState::Sandworm,
+                &[],
+                &[],
+                "The desert of arrakis shapes life.",
+            ),
+            make_summary_with_body(
+                "3",
+                "Already Linked",
+                NoteState::Sandtrout,
+                &["1"],
+                &[],
+                "Arrakis is linked via related.",
+            ),
+            make_summary_with_body(
+                "4",
+                "Substring Only",
+                NoteState::Sandtrout,
+                &[],
+                &[],
+                "Not arrakisan or pseudoarrakis.",
+            ),
+        ];
+        let graph = GardenGraph::build(summaries, 2);
+        assert_eq!(
+            graph.unlinked_mentions(&NoteId("1".into())),
+            vec![NoteId("2".into())]
+        );
     }
 }
