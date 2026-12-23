@@ -2,8 +2,9 @@ pub mod registry;
 
 use anyhow::Result;
 use ix_core::{CommandInfo, Mode, NoteId, NoteMetadata, NoteState, StateCounts};
-pub use registry::{GardenStatsPlugin, PluginHost};
+pub use registry::{GardenStatsPlugin, GraphExportPlugin, PluginHost};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -39,6 +40,20 @@ pub enum PluginAction {
     Notify(String),
     InsertText(String),
     RegisterCommand(CommandInfo),
+    WriteFile { filename: PathBuf, content: String },
+}
+
+/// Lightweight graph snapshot exposed to plugins (e.g. exporters) without exposing store internals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportNote {
+    pub id: NoteId,
+    pub name: String,
+    pub state: NoteState,
+    pub date: String,
+    pub tags: Vec<String>,
+    pub projects: Vec<String>,
+    pub outgoing: Vec<NoteId>,
+    pub backlinks: Vec<NoteId>,
 }
 
 /// Read-only view of editor & garden state passed to plugins, plus an action queue.
@@ -49,6 +64,7 @@ pub struct PluginContext {
     pub total_edges: usize,
     pub orphan_count: usize,
     pub promotion_candidate_count: usize,
+    pub notes: Vec<ExportNote>,
     actions: Vec<PluginAction>,
 }
 
@@ -66,8 +82,21 @@ impl PluginContext {
             total_edges,
             orphan_count,
             promotion_candidate_count,
+            notes: Vec::new(),
             actions: Vec::new(),
         }
+    }
+
+    pub fn with_notes(mut self, notes: Vec<ExportNote>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    pub fn write_file(&mut self, filename: impl Into<PathBuf>, content: impl Into<String>) {
+        self.actions.push(PluginAction::WriteFile {
+            filename: filename.into(),
+            content: content.into(),
+        });
     }
 
     pub fn notify(&mut self, message: impl Into<String>) {
