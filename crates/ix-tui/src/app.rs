@@ -211,6 +211,7 @@ pub struct App {
     // Homescreen & Tending state
     pub home_section: HomeSection,
     pub home_selected: usize,
+    pub planet_index: usize,
     pub tend_tab: TendTab,
     pub tend_selected: usize,
     pub stale_days_threshold: i64,
@@ -258,6 +259,7 @@ impl App {
             meta_editing: false,
             home_section: HomeSection::Promotions,
             home_selected: 0,
+            planet_index: crate::ui::random_planet_index(),
             tend_tab: TendTab::Stale,
             tend_selected: 0,
             stale_days_threshold: 7,

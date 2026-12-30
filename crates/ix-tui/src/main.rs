@@ -157,6 +157,13 @@ mod tests {
         assert!(home_buf.contains("Promotion Suggestions"));
         assert!(home_buf.contains("Orphaned Notes"));
         assert!(home_buf.contains("Spice Trade"));
+        assert!(home_buf.contains("▀█▀"));
+        assert!(home_buf.contains("Digital Garden"));
+        for planet in &ui::PLANETS {
+            for line in planet.lines {
+                assert_eq!(unicode_width::UnicodeWidthStr::width(line), 9);
+            }
+        }
 
         // Open note and render Editor + Inspector.
         app.open_note_id(&n1.metadata.id);

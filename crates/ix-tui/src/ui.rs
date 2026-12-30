@@ -50,32 +50,114 @@ fn state_color(state: NoteState) -> Color {
     }
 }
 
+pub struct PlanetArt {
+    pub lines: [&'static str; 3],
+    pub color: Color,
+    pub ring_color: Color,
+}
+
+/// Small 3-line planets rendered beside the `Ix` ASCII banner on the homescreen.
+pub const PLANETS: [PlanetArt; 5] = [
+    // Ringed desert world (Arrakis-style)
+    PlanetArt {
+        lines: ["  ╭───╮  ", "──┤▒▓▒├──", "  ╰───╯  "],
+        color: Palette::SAND,
+        ring_color: Palette::TERRACOTTA,
+    },
+    // Cratered moon
+    PlanetArt {
+        lines: ["  ╭───╮  ", "  │° ∘│  ", "  ╰─∘─╯  "],
+        color: Palette::MUTED,
+        ring_color: Palette::SAND,
+    },
+    // Banded spice giant
+    PlanetArt {
+        lines: ["  ╭───╮  ", "  │═══│  ", "  ╰───╯  "],
+        color: Palette::TERRACOTTA,
+        ring_color: Palette::SAND,
+    },
+    // Ocean world (Caladan-style)
+    PlanetArt {
+        lines: ["  ╭───╮  ", "  │≈~≈│  ", "  ╰───╯  "],
+        color: Palette::SPICE_BLUE,
+        ring_color: Palette::CHECKBOX,
+    },
+    // Tilted ring planet
+    PlanetArt {
+        lines: ["  ╭─╮ ╱  ", " ╱│▓│╱   ", "  ╰─╯    "],
+        color: Palette::SPICE_BLUE,
+        ring_color: Palette::SAND,
+    },
+];
+
+pub fn random_planet_index() -> usize {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seed = nanos ^ (std::process::id() as u64).rotate_left(17);
+    // SplitMix64 finalizer for an even pick across PLANETS without extra dependencies.
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z as usize) % PLANETS.len()
+}
+
+const IX_LOGO: [&str; 3] = ["▀█▀    ", " █  ▀▄▀", "▄█▄ ▄▀▄"];
+
 fn render_homescreen(frame: &mut Frame, app: &App, area: Rect) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(7),
             Constraint::Min(6),
             Constraint::Length(1),
         ])
         .split(area);
 
     let counts = app.graph.counts_by_state();
+    let planet = &PLANETS[app.planet_index % PLANETS.len()];
+    let root_display = app.store.root().display().to_string();
+
     let header_lines = vec![
         Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                "  IX ",
+                IX_LOGO[0],
                 Style::default()
-                    .fg(Palette::CURSOR_FG)
-                    .bg(Palette::SAND)
+                    .fg(Palette::SAND)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::raw("  "),
+            Span::styled(planet.lines[0], Style::default().fg(planet.ring_color)),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                "  Digital Garden  ",
+                IX_LOGO[1],
+                Style::default()
+                    .fg(Palette::SAND)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(planet.lines[1], Style::default().fg(planet.color)),
+            Span::styled(
+                "   Digital Garden",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                format!("  {}", app.store.root().display()),
+                IX_LOGO[2],
+                Style::default()
+                    .fg(Palette::TERRACOTTA)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(planet.lines[2], Style::default().fg(planet.ring_color)),
+            Span::styled(
+                format!("   {root_display}"),
                 Style::default().fg(Palette::MUTED),
             ),
         ]),
