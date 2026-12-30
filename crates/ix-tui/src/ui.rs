@@ -374,30 +374,42 @@ fn render_home_panel(
 }
 
 fn render_editor(frame: &mut Frame, app: &mut App, area: Rect) {
-    let show_inspector = app.show_inspector && area.width >= 96;
+    let body_area = if !app.buffers.is_empty() && area.height >= 4 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+        render_bufferline(frame, app, rows[0]);
+        rows[1]
+    } else {
+        area
+    };
+
+    let show_inspector = app.show_inspector && body_area.width >= 96;
     let cols = if show_inspector {
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(40), Constraint::Length(32)])
-            .split(area)
+            .split(body_area)
     } else {
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(10)])
-            .split(area)
+            .split(body_area)
     };
 
     let editor_area = cols[0];
     let inner_height = editor_area.height.saturating_sub(2) as usize;
     app.ensure_cursor_visible(inner_height);
 
-    let Some(buf) = app.buffer.as_ref() else {
+    let Some(slot) = app.buffers.get(app.active_buffer) else {
         let empty = Paragraph::new("No note open. Press <Space>f to find or <Space>n to create.")
             .alignment(Alignment::Center)
             .block(Block::default().borders(Borders::ALL));
         frame.render_widget(empty, editor_area);
         return;
     };
+    let buf = &slot.buffer;
 
     let state = buf.metadata.state;
     let dirty_mark = if buf.dirty { " ●" } else { "" };
@@ -422,6 +434,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect) {
         0
     };
     app.last_editor_text_width = inner.width.saturating_sub(gutter_w) as usize;
+    let scroll_line = slot.scroll_line;
 
     let total_lines = buf.rope.len_lines().max(1);
     let sel = buf.selection.clamped(buf.len_chars());
@@ -429,9 +442,9 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect) {
     let head = sel.head;
 
     let mut lines = Vec::with_capacity(inner.height as usize);
-    let end_line = (app.scroll_line + inner.height as usize).min(total_lines);
+    let end_line = (scroll_line + inner.height as usize).min(total_lines);
 
-    for line_idx in app.scroll_line..end_line {
+    for line_idx in scroll_line..end_line {
         let line_start = buf.rope.line_to_char(line_idx);
         let raw = buf.rope.line(line_idx).to_string();
         let text = raw.trim_end_matches(['\n', '\r']);
@@ -482,7 +495,7 @@ fn render_editor(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_inspector(frame: &mut Frame, app: &App, area: Rect) {
-    let Some(buf) = app.buffer.as_ref() else {
+    let Some(buf) = app.active_buf() else {
         return;
     };
     let meta = &buf.metadata;
@@ -664,7 +677,7 @@ fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
             format!(" {msg}"),
             Style::default().fg(Palette::WARN),
         ));
-    } else if let Some(buf) = &app.buffer {
+    } else if let Some(buf) = app.active_buf() {
         let dirty = if buf.dirty { " ●" } else { "" };
         let (line, col) = buf.cursor_line_col();
         let out_n = app.graph.outgoing(&buf.metadata.id).len();
@@ -851,7 +864,7 @@ fn render_metadata_editor(frame: &mut Frame, app: &App, area: Rect) {
     let rect = centered_rect(68, 52, area);
     frame.render_widget(Clear, rect);
 
-    let Some(buf) = app.buffer.as_ref() else {
+    let Some(buf) = app.active_buf() else {
         return;
     };
     let meta = &buf.metadata;
@@ -1202,6 +1215,103 @@ fn render_link_completion(frame: &mut Frame, app: &App, editor_area: Rect) {
             .border_style(Style::default().fg(Palette::SPICE_BLUE)),
     );
     frame.render_widget(list, rect);
+}
+
+fn render_bufferline(frame: &mut Frame, app: &App, area: Rect) {
+    let count = app.buffers.len();
+    let max_b = app.max_buffers();
+    let hint_text = format!(" {count}/{max_b}  gn/gp ");
+    let hint_width = if area.width >= 60 {
+        hint_text.chars().count() as u16
+    } else {
+        0
+    };
+    let tabs_width = area.width.saturating_sub(hint_width) as usize;
+    let sep_budget = count.saturating_sub(1);
+    let per_tab_max = tabs_width
+        .saturating_sub(sep_budget)
+        .checked_div(count)
+        .unwrap_or(12)
+        .max(8);
+    let max_title_chars = per_tab_max.saturating_sub(6).max(4);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (idx, slot) in app.buffers.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("│", Style::default().fg(Palette::MUTED)));
+        }
+        let active = idx == app.active_buffer;
+        let state = slot.buffer.metadata.state;
+        let name = truncate_chars(&slot.buffer.metadata.name, max_title_chars);
+        let tab_bg = if active {
+            Palette::SELECTION_BG
+        } else {
+            Palette::BAR_BG
+        };
+        let name_style = if active {
+            Style::default()
+                .fg(Palette::SAND)
+                .bg(tab_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Palette::MUTED).bg(tab_bg)
+        };
+        let glyph_style = Style::default().fg(state_color(state)).bg(tab_bg);
+
+        spans.push(Span::styled(" ", Style::default().bg(tab_bg)));
+        spans.push(Span::styled(format!("{} ", state.glyph()), glyph_style));
+        spans.push(Span::styled(name, name_style));
+        if slot.buffer.dirty {
+            spans.push(Span::styled(
+                " ●",
+                Style::default()
+                    .fg(Palette::WARN)
+                    .bg(tab_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if slot.external_conflict {
+            spans.push(Span::styled(
+                " !",
+                Style::default()
+                    .fg(Palette::TERRACOTTA)
+                    .bg(tab_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(" ", Style::default().bg(tab_bg)));
+    }
+
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if hint_width > 0 {
+        let target_used = area.width.saturating_sub(hint_width) as usize;
+        if target_used > used {
+            spans.push(Span::styled(
+                " ".repeat(target_used - used),
+                Style::default().bg(Palette::BAR_BG),
+            ));
+        }
+        spans.push(Span::styled(
+            hint_text,
+            Style::default().fg(Palette::MUTED).bg(Palette::BAR_BG),
+        ));
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Palette::BAR_BG));
+    frame.render_widget(bar, area);
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

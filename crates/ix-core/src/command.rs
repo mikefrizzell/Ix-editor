@@ -42,6 +42,10 @@ impl CommandRegistry {
         let mut reg = Self::default();
         for (name, description) in [
             ("w", "Save current note"),
+            ("bn", "Switch to next open buffer (gn)"),
+            ("bp", "Switch to previous open buffer (gp)"),
+            ("bd", "Close current buffer (guards unsaved edits)"),
+            ("bd!", "Force close current buffer"),
             ("q", "Quit (guards unsaved edits)"),
             ("q!", "Force quit without saving"),
             ("wq", "Save current note and quit"),

@@ -12,6 +12,8 @@ pub struct Config {
     pub default_format: NoteFormat,
     /// Minimum combined links (outgoing + backlinks) before Homescreen suggests promoting Sandworm -> Maker.
     pub maker_link_threshold: usize,
+    /// Maximum number of open note buffers kept in the bufferline/tabline.
+    pub max_buffers: usize,
     pub show_line_numbers: bool,
     pub show_inspector: bool,
     pub soft_wrap: bool,
@@ -23,6 +25,7 @@ impl Default for Config {
             garden_dir: None,
             default_format: NoteFormat::Markdown,
             maker_link_threshold: 3,
+            max_buffers: 4,
             show_line_numbers: true,
             show_inspector: true,
             soft_wrap: true,

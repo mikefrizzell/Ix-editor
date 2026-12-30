@@ -179,6 +179,13 @@ pub struct FinderItem {
     pub links: usize,
 }
 
+pub struct BufferSlot {
+    pub buffer: Buffer,
+    pub scroll_line: usize,
+    pub external_conflict: bool,
+    pub last_used: u64,
+}
+
 pub struct App {
     pub config: Config,
     pub store: GardenStore,
@@ -190,10 +197,10 @@ pub struct App {
     pub mode: Mode,
     pub pending: PendingKey,
     pub overlay: Overlay,
-    pub buffer: Option<Buffer>,
-    pub scroll_line: usize,
+    pub buffers: Vec<BufferSlot>,
+    pub active_buffer: usize,
+    use_counter: u64,
     pub last_editor_text_width: usize,
-    pub external_conflict: bool,
     pub show_inspector: bool,
     pub clipboard: OsClipboard,
     pub status_message: Option<String>,
@@ -240,10 +247,10 @@ impl App {
             mode: Mode::Normal,
             pending: PendingKey::None,
             overlay: Overlay::None,
-            buffer: None,
-            scroll_line: 0,
+            buffers: Vec::new(),
+            active_buffer: 0,
+            use_counter: 0,
             last_editor_text_width: 0,
-            external_conflict: false,
             status_message: if warnings.is_empty() {
                 None
             } else {
@@ -321,7 +328,7 @@ impl App {
             })
             .collect();
         PluginContext::new(
-            self.buffer.as_ref().map(|b| b.metadata.clone()),
+            self.active_buf().map(|b| b.metadata.clone()),
             self.graph.counts_by_state(),
             self.graph.total_edges(),
             self.graph.orphans().len(),
@@ -342,7 +349,7 @@ impl App {
             match action {
                 PluginAction::Notify(msg) => self.status_message = Some(msg),
                 PluginAction::InsertText(text) => {
-                    if let Some(buf) = self.buffer.as_mut() {
+                    if let Some(buf) = self.active_buf_mut() {
                         buf.insert_str(&text);
                     }
                 }
@@ -364,7 +371,137 @@ impl App {
         }
     }
 
-    /// Checks for external edits in the flat garden directory and reloads or warns on conflict.
+    pub fn max_buffers(&self) -> usize {
+        self.config.max_buffers.max(1)
+    }
+
+    pub fn active_slot(&self) -> Option<&BufferSlot> {
+        self.buffers.get(self.active_buffer)
+    }
+
+    pub fn active_slot_mut(&mut self) -> Option<&mut BufferSlot> {
+        self.buffers.get_mut(self.active_buffer)
+    }
+
+    pub fn active_buf(&self) -> Option<&Buffer> {
+        self.active_slot().map(|s| &s.buffer)
+    }
+
+    pub fn active_buf_mut(&mut self) -> Option<&mut Buffer> {
+        self.active_slot_mut().map(|s| &mut s.buffer)
+    }
+
+    fn touch_active(&mut self) {
+        self.use_counter = self.use_counter.wrapping_add(1);
+        let stamp = self.use_counter;
+        if let Some(slot) = self.buffers.get_mut(self.active_buffer) {
+            slot.last_used = stamp;
+        }
+    }
+
+    /// Inserts a newly opened/created buffer into the tabline (capped at `max_buffers`).
+    /// Replaces the least-recently-used clean inactive slot when full.
+    fn insert_buffer_slot(&mut self, buffer: Buffer) -> bool {
+        let max_b = self.max_buffers();
+        self.use_counter = self.use_counter.wrapping_add(1);
+        let slot = BufferSlot {
+            buffer,
+            scroll_line: 0,
+            external_conflict: false,
+            last_used: self.use_counter,
+        };
+
+        if self.buffers.len() < max_b {
+            self.buffers.push(slot);
+            self.active_buffer = self.buffers.len() - 1;
+            return true;
+        }
+
+        // Find the least-recently-used clean inactive slot to recycle.
+        let evict_idx = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != self.active_buffer && !s.buffer.dirty)
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| !s.buffer.dirty)
+                    .map(|(i, _)| i)
+            });
+
+        let Some(idx) = evict_idx else {
+            self.status_message = Some(format!(
+                "All {max_b} buffers have unsaved edits! Save (:w) or close (:bd) one first"
+            ));
+            return false;
+        };
+
+        self.buffers[idx] = slot;
+        self.active_buffer = idx;
+        true
+    }
+
+    pub fn next_buffer(&mut self) {
+        if self.buffers.len() <= 1 {
+            return;
+        }
+        self.switch_mode(Mode::Normal);
+        self.link_complete = None;
+        self.pending = PendingKey::None;
+        self.active_buffer = (self.active_buffer + 1) % self.buffers.len();
+        self.touch_active();
+        if let Some(id) = self.active_buf().map(|b| b.metadata.id.clone()) {
+            self.emit_event(GardenEvent::NoteOpened(id));
+        }
+    }
+
+    pub fn prev_buffer(&mut self) {
+        if self.buffers.len() <= 1 {
+            return;
+        }
+        self.switch_mode(Mode::Normal);
+        self.link_complete = None;
+        self.pending = PendingKey::None;
+        self.active_buffer = if self.active_buffer == 0 {
+            self.buffers.len() - 1
+        } else {
+            self.active_buffer - 1
+        };
+        self.touch_active();
+        if let Some(id) = self.active_buf().map(|b| b.metadata.id.clone()) {
+            self.emit_event(GardenEvent::NoteOpened(id));
+        }
+    }
+
+    pub fn close_current_buffer(&mut self, force: bool) {
+        if self.buffers.is_empty() {
+            return;
+        }
+        if !force && self.active_buf().is_some_and(|b| b.dirty) {
+            self.status_message = Some("Unsaved changes! Use :w to save or :bd! to discard".into());
+            return;
+        }
+        self.buffers.remove(self.active_buffer);
+        self.link_complete = None;
+        self.pending = PendingKey::None;
+        self.mode = Mode::Normal;
+        if self.buffers.is_empty() {
+            self.active_buffer = 0;
+            self.view = View::Homescreen;
+            self.status_message = Some("Closed last buffer".into());
+        } else {
+            if self.active_buffer >= self.buffers.len() {
+                self.active_buffer = self.buffers.len() - 1;
+            }
+            self.touch_active();
+        }
+    }
+
+    /// Checks for external edits in the flat garden directory across all open buffers.
     pub fn poll_external_changes(&mut self) {
         let events = self.watcher.poll();
         if events.is_empty() {
@@ -372,55 +509,74 @@ impl App {
         }
         self.reload_graph();
 
-        let active_path = self.buffer.as_ref().and_then(|b| b.path.clone());
-        let Some(active) = active_path else {
+        if self.buffers.is_empty() {
             self.status_message = Some(format!(
                 "Garden updated externally ({} change(s))",
                 events.len()
             ));
             return;
-        };
+        }
 
         for event in events {
             match event {
-                WatchEvent::Modified(p) if p == active => {
-                    let is_dirty = self.buffer.as_ref().is_some_and(|b| b.dirty);
+                WatchEvent::Modified(p) => {
+                    let Some(idx) = self
+                        .buffers
+                        .iter()
+                        .position(|s| s.buffer.path.as_deref() == Some(p.as_path()))
+                    else {
+                        continue;
+                    };
+                    let is_dirty = self.buffers[idx].buffer.dirty;
                     let fname = p
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("note")
                         .to_string();
                     if is_dirty {
-                        self.external_conflict = true;
+                        self.buffers[idx].external_conflict = true;
                         self.status_message = Some(format!(
                             "Conflict: {fname} changed externally! (:e! reload, :w overwrite)"
                         ));
-                    } else if self.open_note_path(&p).is_ok() {
+                    } else if self.reload_slot_from_disk(idx, &p).is_ok() {
                         self.status_message =
                             Some(format!("Reloaded {fname} (changed externally)"));
                     }
                 }
-                WatchEvent::Removed(p) if p == active => {
-                    self.external_conflict = true;
-                    if let Some(b) = self.buffer.as_mut() {
-                        b.dirty = true;
+                WatchEvent::Removed(p) => {
+                    if let Some(slot) = self
+                        .buffers
+                        .iter_mut()
+                        .find(|s| s.buffer.path.as_deref() == Some(p.as_path()))
+                    {
+                        slot.external_conflict = true;
+                        slot.buffer.dirty = true;
+                        self.status_message =
+                            Some("An open note was removed externally! Use :w to restore".into());
                     }
-                    self.status_message =
-                        Some("Active note was removed externally! Use :w to restore".into());
                 }
                 _ => {}
             }
         }
     }
 
+    fn reload_slot_from_disk(&mut self, idx: usize, path: &Path) -> Result<()> {
+        let note = self.store.load_path(path)?;
+        let slot = &mut self.buffers[idx];
+        slot.buffer = Buffer::new(note.path, note.format, note.metadata, &note.body);
+        slot.external_conflict = false;
+        slot.scroll_line = 0;
+        Ok(())
+    }
+
     pub fn reload_current_from_disk(&mut self) {
-        let Some(path) = self.buffer.as_ref().and_then(|b| b.path.clone()) else {
+        let Some(path) = self.active_buf().and_then(|b| b.path.clone()) else {
             self.status_message = Some("No file on disk for current note".into());
             return;
         };
-        match self.open_note_path(&path) {
+        let idx = self.active_buffer;
+        match self.reload_slot_from_disk(idx, &path) {
             Ok(()) => {
-                self.external_conflict = false;
                 self.reload_graph();
                 self.status_message = Some("Reloaded note from disk".into());
             }
@@ -431,21 +587,48 @@ impl App {
     }
 
     pub fn open_note_path(&mut self, path: &Path) -> Result<()> {
+        // Focus existing tab if this file is already open.
+        if let Some(existing_idx) = self
+            .buffers
+            .iter()
+            .position(|s| s.buffer.path.as_deref() == Some(path))
+        {
+            self.active_buffer = existing_idx;
+            self.touch_active();
+            let id = self.buffers[existing_idx].buffer.metadata.id.clone();
+            self.view = View::Editor;
+            self.mode = Mode::Normal;
+            self.pending = PendingKey::None;
+            self.overlay = Overlay::None;
+            self.link_complete = None;
+            self.emit_event(GardenEvent::NoteOpened(id));
+            return Ok(());
+        }
+
         let note = self.store.load_path(path)?;
         let id = note.metadata.id.clone();
-        self.buffer = Some(Buffer::new(
-            note.path,
-            note.format,
-            note.metadata,
-            &note.body,
-        ));
+        // Also deduplicate by immutable note ID in case the path differed (e.g. symlink/relative).
+        if let Some(existing_idx) = self.buffers.iter().position(|s| s.buffer.metadata.id == id) {
+            self.active_buffer = existing_idx;
+            self.touch_active();
+            self.view = View::Editor;
+            self.mode = Mode::Normal;
+            self.pending = PendingKey::None;
+            self.overlay = Overlay::None;
+            self.link_complete = None;
+            self.emit_event(GardenEvent::NoteOpened(id));
+            return Ok(());
+        }
+
+        let buf = Buffer::new(note.path, note.format, note.metadata, &note.body);
+        if !self.insert_buffer_slot(buf) {
+            return Ok(());
+        }
         self.view = View::Editor;
         self.mode = Mode::Normal;
         self.pending = PendingKey::None;
         self.overlay = Overlay::None;
         self.link_complete = None;
-        self.external_conflict = false;
-        self.scroll_line = 0;
         self.emit_event(GardenEvent::NoteOpened(id));
         Ok(())
     }
@@ -482,22 +665,17 @@ impl App {
                     .and_then(|n| n.to_str())
                     .unwrap_or("note")
                     .to_string();
-                self.buffer = Some(Buffer::new(
-                    note.path,
-                    note.format,
-                    note.metadata,
-                    &note.body,
-                ));
-                self.view = View::Editor;
-                self.mode = Mode::Insert;
-                self.overlay = Overlay::None;
-                if let Some(buf) = self.buffer.as_mut() {
-                    buf.move_doc_end(Mode::Insert);
-                    buf.begin_insert_group();
+                let mut buf = Buffer::new(note.path, note.format, note.metadata, &note.body);
+                buf.move_doc_end(Mode::Insert);
+                buf.begin_insert_group();
+                if self.insert_buffer_slot(buf) {
+                    self.view = View::Editor;
+                    self.mode = Mode::Insert;
+                    self.overlay = Overlay::None;
+                    self.reload_graph();
+                    self.emit_event(GardenEvent::NoteCreated(id));
+                    self.status_message = Some(format!("Created {slug} (Sandtrout)"));
                 }
-                self.reload_graph();
-                self.emit_event(GardenEvent::NoteCreated(id));
-                self.status_message = Some(format!("Created {slug} (Sandtrout)"));
             }
             Err(err) => {
                 self.status_message = Some(format!("Create failed: {err}"));
@@ -506,25 +684,30 @@ impl App {
     }
 
     pub fn save_current(&mut self) -> bool {
-        let Some(buf) = self.buffer.as_mut() else {
+        if self.buffers.is_empty() {
             self.status_message = Some("No open note".into());
             return false;
-        };
-        buf.end_insert_group();
-        buf.metadata.updated = Some(ix_core::now_timestamp());
-        let note = ix_core::Note {
-            path: buf.path.clone(),
-            format: buf.format,
-            metadata: buf.metadata.clone(),
-            body: buf.text(),
+        }
+        let idx = self.active_buffer;
+        let note = {
+            let buf = &mut self.buffers[idx].buffer;
+            buf.end_insert_group();
+            buf.metadata.updated = Some(ix_core::now_timestamp());
+            ix_core::Note {
+                path: buf.path.clone(),
+                format: buf.format,
+                metadata: buf.metadata.clone(),
+                body: buf.text(),
+            }
         };
         match self.store.save(&note) {
             Ok(saved_path) => {
                 self.watcher.record_self_write(&saved_path);
-                self.external_conflict = false;
-                let id = buf.metadata.id.clone();
-                buf.path = Some(saved_path.clone());
-                buf.dirty = false;
+                let slot = &mut self.buffers[idx];
+                slot.external_conflict = false;
+                let id = slot.buffer.metadata.id.clone();
+                slot.buffer.path = Some(saved_path.clone());
+                slot.buffer.dirty = false;
                 let fname = saved_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -542,7 +725,7 @@ impl App {
     }
 
     pub fn set_current_state(&mut self, new_state: NoteState) {
-        let Some(buf) = self.buffer.as_mut() else {
+        let Some(buf) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -572,16 +755,20 @@ impl App {
             self.status_message = Some("Usage: :rename <new title>".into());
             return;
         }
-        let Some(buf) = self.buffer.as_mut() else {
+        if self.buffers.is_empty() {
             self.status_message = Some("No open note".into());
             return;
-        };
-        let old_path = buf.path.clone();
-        let mut note = ix_core::Note {
-            path: old_path.clone(),
-            format: buf.format,
-            metadata: buf.metadata.clone(),
-            body: buf.text(),
+        }
+        let idx = self.active_buffer;
+        let old_path = self.buffers[idx].buffer.path.clone();
+        let mut note = {
+            let buf = &self.buffers[idx].buffer;
+            ix_core::Note {
+                path: old_path.clone(),
+                format: buf.format,
+                metadata: buf.metadata.clone(),
+                body: buf.text(),
+            }
         };
         match self.store.rename_and_rewrite(&mut note, trimmed) {
             Ok((new_path, rewritten)) => {
@@ -594,6 +781,7 @@ impl App {
                 for p in &rewritten {
                     self.watcher.record_self_write(p);
                 }
+                let buf = &mut self.buffers[idx].buffer;
                 buf.path = Some(new_path.clone());
                 buf.metadata = note.metadata;
                 buf.dirty = false;
@@ -624,12 +812,12 @@ impl App {
         }
         let from = self.mode;
         if from == Mode::Insert
-            && let Some(buf) = self.buffer.as_mut()
+            && let Some(buf) = self.active_buf_mut()
         {
             buf.end_insert_group();
         }
         if next == Mode::Insert
-            && let Some(buf) = self.buffer.as_mut()
+            && let Some(buf) = self.active_buf_mut()
         {
             buf.begin_insert_group();
         }
@@ -789,26 +977,28 @@ impl App {
             let mode = self.mode;
             match key.code {
                 KeyCode::Char('g') => {
-                    if let Some(b) = self.buffer.as_mut() {
+                    if let Some(b) = self.active_buf_mut() {
                         b.move_doc_start(mode);
                     }
                 }
                 KeyCode::Char('e') => {
-                    if let Some(b) = self.buffer.as_mut() {
+                    if let Some(b) = self.active_buf_mut() {
                         b.move_doc_end(mode);
                     }
                 }
                 KeyCode::Char('h') => {
-                    if let Some(b) = self.buffer.as_mut() {
+                    if let Some(b) = self.active_buf_mut() {
                         b.move_line_start(mode);
                     }
                 }
                 KeyCode::Char('l') => {
-                    if let Some(b) = self.buffer.as_mut() {
+                    if let Some(b) = self.active_buf_mut() {
                         b.move_line_end(mode);
                     }
                 }
                 KeyCode::Char('d') => self.follow_link_under_cursor(),
+                KeyCode::Char('n') => self.next_buffer(),
+                KeyCode::Char('p') => self.prev_buffer(),
                 _ => {}
             }
             return;
@@ -827,7 +1017,7 @@ impl App {
             KeyCode::Esc => {
                 if self.mode == Mode::Select {
                     self.switch_mode(Mode::Normal);
-                } else if let Some(b) = self.buffer.as_mut() {
+                } else if let Some(b) = self.active_buf_mut() {
                     b.collapse_selection();
                 }
             }
@@ -844,14 +1034,14 @@ impl App {
 
             // Helix motions (Normal replaces selection; Select extends it)
             KeyCode::Char('h') | KeyCode::Left => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_left(mode);
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 let wrap_w = self.last_editor_text_width;
                 let soft_wrap = self.config.soft_wrap;
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if soft_wrap && wrap_w > 0 {
                         b.move_down_wrapped(mode, wrap_w);
                     } else {
@@ -862,7 +1052,7 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 let wrap_w = self.last_editor_text_width;
                 let soft_wrap = self.config.soft_wrap;
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if soft_wrap && wrap_w > 0 {
                         b.move_up_wrapped(mode, wrap_w);
                     } else {
@@ -871,37 +1061,37 @@ impl App {
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_right(mode);
                 }
             }
             KeyCode::Char('w') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_word_forward(mode);
                 }
             }
             KeyCode::Char('b') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_word_backward(mode);
                 }
             }
             KeyCode::Char('e') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_word_end(mode);
                 }
             }
             KeyCode::Char('x') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.select_line_extend();
                 }
             }
             KeyCode::Char('%') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.select_all();
                 }
             }
             KeyCode::Char(';') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.collapse_selection();
                 }
             }
@@ -916,14 +1106,14 @@ impl App {
 
             // Helix selection-first actions
             KeyCode::Char('i') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     let min = b.selection.min();
                     b.selection = ix_core::Selection::point(min);
                 }
                 self.switch_mode(Mode::Insert);
             }
             KeyCode::Char('a') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     let max = b.selection.max();
                     b.selection = ix_core::Selection::point(max);
                     b.move_right(Mode::Insert);
@@ -931,19 +1121,19 @@ impl App {
                 self.switch_mode(Mode::Insert);
             }
             KeyCode::Char('o') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.open_line_below();
                 }
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.open_line_above();
                 }
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('d') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     let deleted = b.delete_selection();
                     if !deleted.is_empty() {
                         self.clipboard.set(&deleted);
@@ -954,7 +1144,7 @@ impl App {
                 }
             }
             KeyCode::Char('c') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     let deleted = b.delete_selection();
                     if !deleted.is_empty() {
                         self.clipboard.set(&deleted);
@@ -963,7 +1153,7 @@ impl App {
                 self.switch_mode(Mode::Insert);
             }
             KeyCode::Char('y') => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     let yanked = b.yank_selection();
                     let synced = self.clipboard.set(&yanked);
                     let suffix = if synced { " (OS clipboard)" } else { "" };
@@ -976,7 +1166,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 let os_text = self.clipboard.get();
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if let Some(text) = os_text {
                         b.register = text;
                     }
@@ -985,7 +1175,7 @@ impl App {
             }
             KeyCode::Char('P') => {
                 let os_text = self.clipboard.get();
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if let Some(text) = os_text {
                         b.register = text;
                     }
@@ -993,14 +1183,14 @@ impl App {
                 }
             }
             KeyCode::Char('u') => {
-                if let Some(b) = self.buffer.as_mut()
+                if let Some(b) = self.active_buf_mut()
                     && !b.undo()
                 {
                     self.status_message = Some("Already at oldest change".into());
                 }
             }
             KeyCode::Char('U') => {
-                if let Some(b) = self.buffer.as_mut()
+                if let Some(b) = self.active_buf_mut()
                     && !b.redo()
                 {
                     self.status_message = Some("Already at newest change".into());
@@ -1008,8 +1198,8 @@ impl App {
             }
             KeyCode::Char('n') => {
                 if !self.last_search.is_empty()
-                    && let Some(b) = self.buffer.as_mut()
-                    && !b.find_next(&self.last_search)
+                    && let Some(slot) = self.buffers.get_mut(self.active_buffer)
+                    && !slot.buffer.find_next(&self.last_search)
                 {
                     self.status_message = Some(format!("Not found: {}", self.last_search));
                 }
@@ -1065,36 +1255,36 @@ impl App {
             }
             KeyCode::Enter => {
                 self.link_complete = None;
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.insert_newline();
                 }
             }
             KeyCode::Backspace => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.backspace();
                 }
                 self.refresh_link_completion();
             }
             KeyCode::Delete => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.delete_forward();
                 }
                 self.refresh_link_completion();
             }
             KeyCode::Tab => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.insert_str("  ");
                 }
                 self.refresh_link_completion();
             }
             KeyCode::Left => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_left(Mode::Insert);
                 }
                 self.refresh_link_completion();
             }
             KeyCode::Right => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.move_right(Mode::Insert);
                 }
                 self.refresh_link_completion();
@@ -1102,7 +1292,7 @@ impl App {
             KeyCode::Up => {
                 let wrap_w = self.last_editor_text_width;
                 let soft_wrap = self.config.soft_wrap;
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if soft_wrap && wrap_w > 0 {
                         b.move_up_wrapped(Mode::Insert, wrap_w);
                     } else {
@@ -1114,7 +1304,7 @@ impl App {
             KeyCode::Down => {
                 let wrap_w = self.last_editor_text_width;
                 let soft_wrap = self.config.soft_wrap;
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     if soft_wrap && wrap_w > 0 {
                         b.move_down_wrapped(Mode::Insert, wrap_w);
                     } else {
@@ -1124,7 +1314,7 @@ impl App {
                 self.refresh_link_completion();
             }
             KeyCode::Char(ch) => {
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.insert_char(ch);
                 }
                 self.refresh_link_completion();
@@ -1135,7 +1325,7 @@ impl App {
 
     pub fn refresh_link_completion(&mut self) {
         let context = {
-            let Some(b) = self.buffer.as_ref() else {
+            let Some(b) = self.active_buf() else {
                 self.link_complete = None;
                 return;
             };
@@ -1158,7 +1348,7 @@ impl App {
             return;
         };
 
-        let active_id = self.buffer.as_ref().map(|b| b.metadata.id.clone());
+        let active_id = self.active_buf().map(|b| b.metadata.id.clone());
         let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
         let pattern = Pattern::parse(&query, CaseMatching::Ignore, Normalization::Smart);
         let mut scratch = Vec::new();
@@ -1205,7 +1395,7 @@ impl App {
         let Some(choice) = lc.items.get(lc.selected) else {
             return;
         };
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             return;
         };
         let replacement = match b.format {
@@ -1238,7 +1428,7 @@ impl App {
             }
             KeyCode::Char('p') => self.overlay = Overlay::Plugins,
             KeyCode::Char('m') => {
-                if let Some(b) = self.buffer.as_ref() {
+                if let Some(b) = self.active_buf() {
                     let next = b.metadata.state.next();
                     self.set_current_state(next);
                 }
@@ -1265,7 +1455,7 @@ impl App {
                     PromptKind::Command => self.exec_command(&text),
                     PromptKind::Search => {
                         self.last_search = text.clone();
-                        if let Some(b) = self.buffer.as_mut()
+                        if let Some(b) = self.active_buf_mut()
                             && !b.find_next(&text)
                         {
                             self.status_message = Some(format!("Not found: {text}"));
@@ -1400,7 +1590,7 @@ impl App {
 
     fn follow_link_under_cursor(&mut self) {
         let target = {
-            let Some(buf) = self.buffer.as_ref() else {
+            let Some(buf) = self.active_buf() else {
                 return;
             };
             let head = buf.selection.head.min(buf.len_chars());
@@ -1441,6 +1631,10 @@ impl App {
             "w" | "write" => {
                 self.save_current();
             }
+            "bn" | "bnext" => self.next_buffer(),
+            "bp" | "bprev" => self.prev_buffer(),
+            "bd" | "bclose" => self.close_current_buffer(false),
+            "bd!" => self.close_current_buffer(true),
             "q" | "quit" => self.try_quit(false),
             "q!" => self.try_quit(true),
             "wq" => {
@@ -1492,7 +1686,7 @@ impl App {
     }
 
     pub fn open_metadata_editor(&mut self) {
-        if self.buffer.is_none() {
+        if self.buffers.is_empty() {
             self.status_message = Some("Open a note first to edit metadata".into());
             return;
         }
@@ -1535,7 +1729,7 @@ impl App {
                 self.meta_field = self.meta_field.prev();
             }
             KeyCode::Char('h') | KeyCode::Left if self.meta_field == MetaField::State => {
-                if let Some(b) = self.buffer.as_ref() {
+                if let Some(b) = self.active_buf() {
                     let prev = match b.metadata.state {
                         NoteState::Sandtrout => NoteState::Maker,
                         NoteState::Sandworm => NoteState::Sandtrout,
@@ -1547,14 +1741,14 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Char(' ')
                 if self.meta_field == MetaField::State =>
             {
-                if let Some(b) = self.buffer.as_ref() {
+                if let Some(b) = self.active_buf() {
                     let next = b.metadata.state.next();
                     self.set_current_state(next);
                 }
             }
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('c') => {
                 if self.meta_field == MetaField::State {
-                    if let Some(b) = self.buffer.as_ref() {
+                    if let Some(b) = self.active_buf() {
                         let next = b.metadata.state.next();
                         self.set_current_state(next);
                     }
@@ -1572,7 +1766,7 @@ impl App {
     }
 
     pub fn current_meta_field_text(&self, field: MetaField) -> String {
-        let Some(buf) = self.buffer.as_ref() else {
+        let Some(buf) = self.active_buf() else {
             return String::new();
         };
         match field {
@@ -1605,7 +1799,7 @@ impl App {
             }
             MetaField::Projects => {
                 let items = parse_meta_list(raw, '@');
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.metadata.projects = items;
                     b.dirty = true;
                 }
@@ -1613,14 +1807,14 @@ impl App {
             }
             MetaField::Tags => {
                 let items = parse_meta_list(raw, '#');
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.metadata.tags = items;
                     b.dirty = true;
                 }
                 self.save_current();
             }
             MetaField::Related => {
-                let self_id = self.buffer.as_ref().map(|b| b.metadata.id.clone());
+                let self_id = self.active_buf().map(|b| b.metadata.id.clone());
                 let mut resolved = Vec::new();
                 let mut unresolved = Vec::new();
                 for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1632,7 +1826,7 @@ impl App {
                         unresolved.push(token.to_string());
                     }
                 }
-                if let Some(b) = self.buffer.as_mut() {
+                if let Some(b) = self.active_buf_mut() {
                     b.metadata.related = resolved;
                     b.dirty = true;
                 }
@@ -1651,7 +1845,7 @@ impl App {
             self.status_message = Some("Usage: :tag <name> [...]".into());
             return;
         }
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1677,7 +1871,7 @@ impl App {
             self.status_message = Some("Usage: :untag <name> [...]".into());
             return;
         }
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1701,7 +1895,7 @@ impl App {
             self.status_message = Some("Usage: :project <name> [...]".into());
             return;
         }
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1732,7 +1926,7 @@ impl App {
             self.status_message = Some("Usage: :unproject <name> [...]".into());
             return;
         }
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1768,7 +1962,7 @@ impl App {
             .get(&target_id)
             .map(|s| s.metadata.name.clone())
             .unwrap_or_else(|| target_id.0.clone());
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1796,7 +1990,7 @@ impl App {
             .graph
             .resolve_target(&LinkTarget::Title(query.to_string()))
             .unwrap_or_else(|| NoteId(query.to_string()));
-        let Some(b) = self.buffer.as_mut() else {
+        let Some(b) = self.active_buf_mut() else {
             self.status_message = Some("No open note".into());
             return;
         };
@@ -1836,7 +2030,7 @@ impl App {
         let len = self.current_tend_list_len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.view = if self.buffer.is_some() {
+                self.view = if !self.buffers.is_empty() {
                     View::Editor
                 } else {
                     View::Homescreen
@@ -1916,26 +2110,27 @@ impl App {
     }
 
     fn try_quit(&mut self, force: bool) {
-        if !force && self.buffer.as_ref().is_some_and(|b| b.dirty) {
+        if !force && self.buffers.iter().any(|s| s.buffer.dirty) {
             self.status_message = Some("Unsaved changes! Use :w to save or :q! to discard".into());
             return;
         }
         self.should_quit = true;
     }
 
-    /// Ensures the cursor's logical line stays visible within `viewport_height`.
+    /// Ensures the active buffer's cursor line stays visible within `viewport_height`.
     pub fn ensure_cursor_visible(&mut self, viewport_height: usize) {
-        let Some(buf) = self.buffer.as_ref() else {
+        let Some(slot) = self.active_slot_mut() else {
             return;
         };
         let height = viewport_height.max(1);
-        let cur_line = buf
+        let cur_line = slot
+            .buffer
             .rope
-            .char_to_line(buf.selection.head.min(buf.len_chars()));
-        if cur_line < self.scroll_line {
-            self.scroll_line = cur_line;
-        } else if cur_line >= self.scroll_line + height {
-            self.scroll_line = cur_line + 1 - height;
+            .char_to_line(slot.buffer.selection.head.min(slot.buffer.len_chars()));
+        if cur_line < slot.scroll_line {
+            slot.scroll_line = cur_line;
+        } else if cur_line >= slot.scroll_line + height {
+            slot.scroll_line = cur_line + 1 - height;
         }
     }
 }

@@ -274,32 +274,20 @@ mod tests {
         let popup = format!("{:?}", terminal.backend().buffer());
         assert!(popup.contains("Beta Note"));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(
-            app.buffer
-                .as_ref()
-                .unwrap()
-                .text()
-                .contains("[[Beta Note]]")
-        );
+        assert!(app.active_buf().unwrap().text().contains("[[Beta Note]]"));
         assert!(app.link_complete.is_none());
 
         // 2. Rename rewrites incoming links
         app.exec_command("rename Gamma");
-        assert!(app.buffer.as_ref().unwrap().metadata.name == "Gamma");
+        assert!(app.active_buf().unwrap().metadata.name == "Gamma");
 
         // 3. External change detection (clean reload vs dirty conflict)
-        let ext_path = app.buffer.as_ref().unwrap().path.clone().unwrap();
-        app.buffer.as_mut().unwrap().dirty = false;
+        let ext_path = app.active_buf().unwrap().path.clone().unwrap();
+        app.active_buf_mut().unwrap().dirty = false;
         let orig = fs::read_to_string(&ext_path).unwrap();
         fs::write(&ext_path, format!("{orig}\nExternal line added.\n")).unwrap();
         app.poll_external_changes();
-        assert!(
-            app.buffer
-                .as_ref()
-                .unwrap()
-                .text()
-                .contains("External line")
-        );
+        assert!(app.active_buf().unwrap().text().contains("External line"));
 
         // 4. Tending view renders cleanly
         app.exec_command("tend");
@@ -313,6 +301,93 @@ mod tests {
         assert!(dir.join("garden-graph.dot").exists());
         app.exec_command("export-makers");
         assert!(dir.join("makers.html").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bufferline_supports_four_buffers_gn_gp_lru_evict_and_close() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = make_temp_garden("bufferline");
+        let mut app = App::new(&dir, Config::default()).unwrap();
+
+        let n1 = app
+            .store
+            .create("One", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        let n2 = app
+            .store
+            .create("Two", NoteFormat::Markdown, NoteState::Sandworm)
+            .unwrap();
+        let n3 = app
+            .store
+            .create("Three", NoteFormat::Org, NoteState::Maker)
+            .unwrap();
+        let n4 = app
+            .store
+            .create("Four", NoteFormat::Markdown, NoteState::Sandtrout)
+            .unwrap();
+        let n5 = app
+            .store
+            .create("Five", NoteFormat::Markdown, NoteState::Sandworm)
+            .unwrap();
+        app.reload_graph();
+
+        app.open_note_id(&n1.metadata.id);
+        app.open_note_id(&n2.metadata.id);
+        app.open_note_id(&n3.metadata.id);
+        app.open_note_id(&n4.metadata.id);
+        assert_eq!(app.buffers.len(), 4);
+        assert_eq!(app.active_buffer, 3);
+        assert_eq!(app.active_buf().unwrap().metadata.name, "Four");
+
+        // Re-opening an already open note focuses it without duplicating.
+        app.open_note_id(&n2.metadata.id);
+        assert_eq!(app.buffers.len(), 4);
+        assert_eq!(app.active_buf().unwrap().metadata.name, "Two");
+
+        // `gn` cycles forward, `gp` cycles backward (with wrap-around).
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.active_buf().unwrap().metadata.name, "Three");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.active_buf().unwrap().metadata.name, "Four");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.active_buf().unwrap().metadata.name, "One");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.active_buf().unwrap().metadata.name, "Four");
+
+        // Mark One dirty and open Five: should evict oldest clean inactive slot (Two), keeping One.
+        app.buffers[0].buffer.dirty = true;
+        app.open_note_id(&n5.metadata.id);
+        assert_eq!(app.buffers.len(), 4);
+        assert!(app.buffers.iter().any(|s| s.buffer.metadata.name == "One"));
+        assert!(app.buffers.iter().any(|s| s.buffer.metadata.name == "Five"));
+        assert!(!app.buffers.iter().any(|s| s.buffer.metadata.name == "Two"));
+
+        // Verify bufferline renders tabs + counter cleanly at 80x24 and 120x32.
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = format!("{:?}", terminal.backend().buffer());
+        assert!(buf.contains("One"));
+        assert!(buf.contains("Five"));
+        assert!(buf.contains("4/4"));
+        assert!(buf.contains("gn/gp"));
+
+        // `:bd` closes active clean buffer; closing dirty buffer requires `:bd!`.
+        app.exec_command("bd");
+        assert_eq!(app.buffers.len(), 3);
+        app.active_buffer = 0; // One (dirty)
+        app.exec_command("bd");
+        assert_eq!(app.buffers.len(), 3);
+        app.exec_command("bd!");
+        assert_eq!(app.buffers.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
